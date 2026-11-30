@@ -1,9 +1,16 @@
 #!/bin/bash
 # MoviePilot lifecycle: loopback MP + fnOS unified gateway on app.sock.
 
+CMD_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck disable=SC1091
+. "${CMD_DIR}/environment"
+# shellcheck disable=SC1091
+. "${CMD_DIR}/authorization"
+
 LOG_FILE="${TRIM_PKGVAR:-/tmp}/app.log"
 PID_FILE="${TRIM_PKGVAR:-/tmp}/app.pid"
 GW_PID_FILE="${TRIM_PKGVAR:-/tmp}/gateway.pid"
+WATCH_PID_FILE="${TRIM_PKGVAR:-/tmp}/watch-restart.pid"
 APP_DIR="${TRIM_APPDEST}/server"
 GATEWAY_JS="${TRIM_APPDEST}/gateway/server.js"
 SOCKET_PATH="${TRIM_APPDEST}/app.sock"
@@ -14,7 +21,6 @@ BOOTSTRAP_FLAG="${TRIM_PKGVAR:-/tmp}/needs_bootstrap"
 NODE_BIN=""
 
 export PATH="${APP_DIR}/venv/bin:${RUNTIME_BIN}:${PATH}"
-export HOME="${HOME:-${TRIM_PKGVAR:-/tmp}}"
 
 # data-share order matches config/resource: config, core
 SHARE_PATHS="${TRIM_DATA_SHARE_PATHS:-}"
@@ -31,12 +37,18 @@ else
 fi
 mkdir -p "${CONFIG_DIR}" "${CORE_DIR}" "${TRIM_PKGVAR:-/tmp}"
 
+# Mapped HOME / tmp / XDG for browser components (not /home/<app> alone).
+prepare_native_environment || true
+publish_authorized_paths || true
+
 export CONFIG_DIR
 export MOVIEPILOT_CONFIG_DIR="${CONFIG_DIR}"
-# Prefer browsers baked into the package; fall back to data-share core.
+export MOVIEPILOT_PKGVAR="${TRIM_PKGVAR:-/tmp}"
+export MOVIEPILOT_ALLOWED_PATHS_FILE="${TRIM_PKGVAR:-/tmp}/.accessible_paths"
+# Prefer browsers baked into the package; fall back to data-share / XDG cache.
 if [ -d "${APP_DIR}/.cloakbrowser" ]; then
   export CLOAKBROWSER_CACHE_DIR="${APP_DIR}/.cloakbrowser"
-else
+elif [ -n "${CORE_DIR}" ]; then
   export CLOAKBROWSER_CACHE_DIR="${CORE_DIR}"
 fi
 # Loopback only — public entry is the unified gateway socket.
@@ -66,7 +78,63 @@ PORT=${PORT}
 TZ=${TZ}
 GATEWAY_PREFIX=${GATEWAY_PREFIX}
 SOCKET_PATH=${SOCKET_PATH}
+HOME=${HOME}
+TMPDIR=${TMPDIR:-/tmp}
+XDG_CACHE_HOME=${XDG_CACHE_HOME:-}
+MOVIEPILOT_ALLOWED_PATHS_FILE=${MOVIEPILOT_ALLOWED_PATHS_FILE}
+TRIM_PKGVAR=${TRIM_PKGVAR:-}
+TRIM_DATA_ACCESSIBLE_PATHS=${TRIM_DATA_ACCESSIBLE_PATHS:-}
 EOF
+}
+
+stop_watcher() {
+  if [ -f "${WATCH_PID_FILE}" ]; then
+    local wpid
+    wpid="$(cat "${WATCH_PID_FILE}" 2>/dev/null || true)"
+    if [ -n "${wpid}" ]; then
+      kill "${wpid}" 2>/dev/null || true
+      sleep 0.2
+      kill -9 "${wpid}" 2>/dev/null || true
+    fi
+    rm -f "${WATCH_PID_FILE}"
+  fi
+  pkill -f "${APP_DIR}/watch-restart.sh" 2>/dev/null || true
+  return 0
+}
+
+start_watcher() {
+  local watcher=""
+  if [ -x "${APP_DIR}/watch-restart.sh" ]; then
+    watcher="${APP_DIR}/watch-restart.sh"
+  elif [ -f "${TRIM_APPDEST}/../resources/watch-restart.sh" ]; then
+    watcher="${TRIM_APPDEST}/../resources/watch-restart.sh"
+  elif [ -f "${CMD_DIR}/../resources/watch-restart.sh" ]; then
+    watcher="${CMD_DIR}/../resources/watch-restart.sh"
+  fi
+  [ -n "${watcher}" ] || return 0
+  stop_watcher
+  APP_DIR="${APP_DIR}" LOG_FILE="${LOG_FILE}" TRIM_PKGVAR="${TRIM_PKGVAR}" \
+    START_MARKER="[fnOS] MoviePilot service starting" \
+    nohup bash "${watcher}" >> "${LOG_FILE}" 2>&1 &
+  echo $! > "${WATCH_PID_FILE}"
+  log_msg "restart watcher started pid=$(cat "${WATCH_PID_FILE}" 2>/dev/null || echo '?')"
+}
+
+wait_services_ready() {
+  # Give first boot / resource fetch time before declaring failure.
+  local i
+  for i in $(seq 1 40); do
+    if gateway_running && (cd "${APP_DIR}" && ./moviepilot status) >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  # Gateway up + sock is enough for iframe loading page; MP may still be warming.
+  if gateway_running; then
+    log_msg "gateway ready; backend still warming (not treating as start failure)"
+    return 0
+  fi
+  return 1
 }
 
 resolve_node() {
@@ -350,6 +418,8 @@ start_app() {
   if status_app; then
     return 0
   fi
+  prepare_native_environment || log_msg "prepare_native_environment warning"
+  publish_authorized_paths || log_msg "publish_authorized_paths warning"
   if ! bootstrap_if_needed; then
     return 1
   fi
@@ -367,23 +437,43 @@ start_app() {
   if [ ! -f "${APP_DIR}/app/api/endpoints/fnos_gateway.py" ] && [ -f "${TRIM_APPDEST}/../overlays/fnos_gateway.py" ]; then
     true
   fi
+  # Install native helpers if this package was built before they shipped.
+  if [ ! -f "${APP_DIR}/fnos_native.py" ] && [ -f "${CMD_DIR}/../resources/fnos_native.py" ]; then
+    cp -a "${CMD_DIR}/../resources/fnos_native.py" "${APP_DIR}/fnos_native.py" 2>/dev/null || true
+  fi
+  if [ ! -x "${APP_DIR}/watch-restart.sh" ] && [ -f "${CMD_DIR}/../resources/watch-restart.sh" ]; then
+    cp -a "${CMD_DIR}/../resources/watch-restart.sh" "${APP_DIR}/watch-restart.sh" 2>/dev/null || true
+    chmod +x "${APP_DIR}/watch-restart.sh" 2>/dev/null || true
+  fi
   ensure_env_file
+  # Cycle marker: waiting page / watcher only treat errors after this line.
+  echo "[fnOS] MoviePilot service starting" >> "${LOG_FILE}"
   log_msg "Starting MoviePilot loopback (web=${HOST}:${NGINX_PORT} api=${HOST}:${PORT})..."
-  if ! mp_cli start >> "${LOG_FILE}" 2>&1; then
-    log_msg "moviepilot start failed"
-    echo "Failed to start MoviePilot; see ${LOG_FILE}" > "${TRIM_TEMP_LOGFILE:-/tmp/moviepilot.err}"
-    return 1
-  fi
+  # Start gateway first so iframe can show loading page while MP warms up.
   if ! start_gateway; then
-    mp_cli stop >> "${LOG_FILE}" 2>&1 || true
     return 1
   fi
+  if ! mp_cli start >> "${LOG_FILE}" 2>&1; then
+    log_msg "moviepilot start reported failure; waiting/retry once"
+    # Resource update / soft race: one soft retry before failing enable.
+    sleep 3
+    if ! mp_cli start >> "${LOG_FILE}" 2>&1; then
+      if ! wait_services_ready; then
+        log_msg "moviepilot start failed"
+        echo "Failed to start MoviePilot; see ${LOG_FILE}" > "${TRIM_TEMP_LOGFILE:-/tmp/moviepilot.err}"
+        return 1
+      fi
+    fi
+  fi
+  wait_services_ready || log_msg "services still warming after wait window"
+  start_watcher
   pgrep -f "${APP_DIR}/venv/bin/python" | head -n 1 > "${PID_FILE}" 2>/dev/null || true
   return 0
 }
 
 stop_app() {
   log_msg "Stopping MoviePilot gateway + services..."
+  stop_watcher
   stop_gateway
   if [ -x "${APP_DIR}/moviepilot" ]; then
     mp_cli stop >> "${LOG_FILE}" 2>&1 || true

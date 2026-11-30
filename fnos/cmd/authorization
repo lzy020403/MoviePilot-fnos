@@ -1,0 +1,27 @@
+#!/bin/bash
+# Publish fnOS authorized directory snapshot for MoviePilot LocalStorage checks.
+
+publish_authorized_paths() {
+  local snapshot="${TRIM_PKGVAR:?}/.accessible_paths"
+  local staged
+  mkdir -p -- "$TRIM_PKGVAR" || return 1
+  staged="$(mktemp "${snapshot}.XXXXXX")" || return 1
+  # Always rewrite: empty string means last grant was revoked.
+  if ! printf '%s' "${TRIM_DATA_ACCESSIBLE_PATHS:-}" > "$staged" || ! chmod 600 "$staged"; then
+    rm -f -- "$staged"
+    return 1
+  fi
+  # config_callback may run as root; backend runs as package user.
+  if [ -n "${TRIM_UID:-}" ] && [ -n "${TRIM_GID:-}" ]; then
+    if ! chown "${TRIM_UID}:${TRIM_GID}" "$staged" 2>/dev/null; then
+      # Non-fatal if chown unavailable in some install phases.
+      true
+    fi
+  fi
+  if ! mv -f -- "$staged" "$snapshot"; then
+    rm -f -- "$staged"
+    return 1
+  fi
+  export MOVIEPILOT_ALLOWED_PATHS_FILE="$snapshot"
+  return 0
+}

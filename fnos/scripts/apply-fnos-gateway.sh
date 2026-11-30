@@ -25,7 +25,6 @@ cp -a "${OVERLAY}" "${SERVER}/app/api/endpoints/fnos_gateway.py"
 ROUTERS="${SERVER}/app/api/routers.py"
 if ! grep -q 'fnos_gateway' "${ROUTERS}"; then
   echo "==> patch API_V1_ROUTER_SPECS for fnos_gateway"
-  # Import next to other endpoint imports.
   if grep -q 'from app.api.endpoints import (' "${ROUTERS}"; then
     python3 - <<PY
 from pathlib import Path
@@ -56,15 +55,17 @@ else
   echo "==> routers.py already references fnos_gateway"
 fi
 
+# Native path helpers + LocalStorage wrap.
+if [ -x "${SCRIPT_DIR}/apply-fnos-native.sh" ] || [ -f "${SCRIPT_DIR}/apply-fnos-native.sh" ]; then
+  PACK_ROOT="${PACK_ROOT}" bash "${SCRIPT_DIR}/apply-fnos-native.sh" "${SERVER}"
+fi
+
 PUBLIC="${SERVER}/public"
 if [ ! -f "${PUBLIC}/index.html" ]; then
   echo "public/index.html missing; skip bootstrap inject" >&2
   exit 0
 fi
 
-# Production frontend uses relative base './' and VITE_API_BASE_URL=api/v1/,
-# so under /app/moviepilot/ no mass JS rewrite is required. Inject SSO bootstrap only.
-# Always refresh so older bootstrap (auth-only) is replaced with auth+user persist sync.
 echo "==> inject/refresh fnOS SSO bootstrap in public/index.html"
 python3 - <<PY
 import re
@@ -72,12 +73,64 @@ from pathlib import Path
 html_path = Path(${PUBLIC@Q}) / "index.html"
 prefix = ${PREFIX@Q}.rstrip("/")
 marker = ${BOOTSTRAP_MARKER@Q}
-# Always refresh gateway-session so X-Trim-Isadmin / permissions changes
-# cannot stick in pinia persist (auth + user) across visits.
+# IMPORTANT: bake the full gateway URL into one string.
+# Do NOT write a separate '"/api/v1/' fragment — rewrite-public-prefix.sh
+# would turn prefix+"/api/v1/..." into a doubled /app/moviepilot/app/moviepilot/... path.
 script = f"""
 <script data-{marker}="1">
 (function () {{
+  var homeUrl = "{prefix}/";
   var sessionUrl = "{prefix}/api/v1/fnos/gateway-session";
+
+  function applySession(payload, data) {{
+    var token = payload.access_token || (data && data.access_token);
+    if (!token) return false;
+    localStorage.setItem("auth", JSON.stringify({{
+      token: token,
+      remember: true,
+      originalPath: null
+    }}));
+    var perms = payload.permissions || {{}};
+    var prev = null;
+    try {{ prev = JSON.parse(localStorage.getItem("user") || "null"); }} catch (_) {{}}
+    var level = payload.level != null ? payload.level : (prev && prev.level != null ? prev.level : 1);
+    localStorage.setItem("user", JSON.stringify({{
+      superUser: !!payload.super_user,
+      userID: payload.user_id != null ? payload.user_id : -1,
+      userName: payload.user_name || "",
+      avatar: payload.avatar || (prev && prev.avatar) || "",
+      level: level,
+      permissions: {{
+        discovery: perms.discovery !== false,
+        search: perms.search !== false,
+        subscribe: perms.subscribe !== false,
+        manage: !!perms.manage,
+        admin: !!perms.admin,
+        features: perms.features || {{}}
+      }}
+    }}));
+    return true;
+  }}
+
+  function refreshSession() {{
+    return fetch(sessionUrl, {{ credentials: "include", cache: "no-store" }})
+      .then(function (res) {{
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        return res.json();
+      }})
+      .then(function (data) {{
+        var payload = (data && data.data) || data || {{}};
+        if (!applySession(payload, data)) throw new Error("no token");
+        try {{ location.reload(); }} catch (_) {{ location.href = homeUrl; }}
+      }})
+      .catch(function (err) {{
+        console.warn("[fnos-gateway] refreshSession failed:", err);
+      }});
+  }}
+
+  window.MoviePilotFnos = window.MoviePilotFnos || {{}};
+  window.MoviePilotFnos.refreshSession = refreshSession;
+
   try {{
     var xhr = new XMLHttpRequest();
     xhr.open("GET", sessionUrl, false);
@@ -86,30 +139,7 @@ script = f"""
     if (xhr.status >= 200 && xhr.status < 300) {{
       var data = JSON.parse(xhr.responseText || "{{}}");
       var payload = (data && data.data) || data || {{}};
-      var token = payload.access_token || (data && data.access_token);
-      if (token) {{
-        localStorage.setItem("auth", JSON.stringify({{
-          token: token,
-          remember: true,
-          originalPath: null
-        }}));
-        var perms = payload.permissions || {{}};
-        localStorage.setItem("user", JSON.stringify({{
-          superUser: !!payload.super_user,
-          userID: payload.user_id != null ? payload.user_id : -1,
-          userName: payload.user_name || "",
-          avatar: payload.avatar || "",
-          level: payload.level != null ? payload.level : 1,
-          permissions: {{
-            discovery: perms.discovery !== false,
-            search: perms.search !== false,
-            subscribe: perms.subscribe !== false,
-            manage: !!perms.manage,
-            admin: !!perms.admin,
-            features: perms.features || {{}}
-          }}
-        }}));
-      }}
+      applySession(payload, data);
     }} else {{
       console.warn("[fnos-gateway] SSO bootstrap HTTP", xhr.status, xhr.responseText);
     }}
@@ -136,5 +166,17 @@ else:
 html_path.write_text(text, encoding="utf-8")
 print("bootstrap injected")
 PY
+
+if [ -d "${PUBLIC}/assets" ]; then
+  echo "==> patch frontend session refresh"
+  python3 "${SCRIPT_DIR}/patch-frontend-session.py" "${PUBLIC}" || true
+fi
+
+# Ship watcher next to server for runtime use.
+mkdir -p "${SERVER}/../resources" 2>/dev/null || true
+if [ -f "${PACK_ROOT}/resources/watch-restart.sh" ]; then
+  cp -a "${PACK_ROOT}/resources/watch-restart.sh" "${SERVER}/watch-restart.sh"
+  chmod +x "${SERVER}/watch-restart.sh" || true
+fi
 
 echo "==> apply-fnos-gateway done"

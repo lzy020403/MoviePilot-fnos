@@ -1,0 +1,30 @@
+#!/bin/bash
+# Prepare HOME / XDG / browser cache under fnOS mapped dirs.
+
+prepare_native_environment() {
+  # Prefer mapped home; fall back to pkgvar. Never rely on /home/<app> alone.
+  if [ -n "${TRIM_PKGHOME:-}" ]; then
+    export HOME="${TRIM_PKGHOME}"
+  elif [ -n "${TRIM_PKGVAR:-}" ]; then
+    export HOME="${TRIM_PKGVAR}/home"
+  else
+    export HOME="${HOME:-/tmp/moviepilot-home}"
+  fi
+
+  if [ -n "${TRIM_PKGTMP:-}" ]; then
+    export TMPDIR="${TRIM_PKGTMP}"
+  else
+    export TMPDIR="${TRIM_PKGVAR:-/tmp}/tmp"
+  fi
+
+  export XDG_CACHE_HOME="${HOME}/.cache"
+  export XDG_CONFIG_HOME="${HOME}/.config"
+  export XDG_DATA_HOME="${HOME}/.local/share"
+  export CLOAKBROWSER_CACHE_DIR="${CLOAKBROWSER_CACHE_DIR:-${XDG_CACHE_HOME}/cloakbrowser}"
+  export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-${XDG_CACHE_HOME}/ms-playwright}"
+
+  mkdir -p -- "$HOME" "$TMPDIR" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" \
+    "$CLOAKBROWSER_CACHE_DIR" "$PLAYWRIGHT_BROWSERS_PATH" || return 1
+  [ -w "$HOME" ] && [ -w "$TMPDIR" ] || return 1
+  return 0
+}

@@ -365,10 +365,13 @@ hash -r 2>/dev/null || true
 node --version
 npm --version
 
-if [ ! -f "${FE_ZIP}" ]; then
-  FE_TAG="$(tr -d '[:space:]' < "${FE_VER_FILE}" 2>/dev/null || true)"
-  FE_TAG="${FE_TAG:-${FE_TAG_DEFAULT}}"
-  echo "==> download frontend ${FE_TAG} into prepack cache"
+# Pin frontend archive to version.py FRONTEND_VERSION; invalidate stale cached zip.
+FE_TAG="${FE_TAG_DEFAULT}"
+CACHED_FE_TAG="$(tr -d '[:space:]' < "${FE_VER_FILE}" 2>/dev/null || true)"
+if [ ! -f "${FE_ZIP}" ] || [ "${CACHED_FE_TAG}" != "${FE_TAG}" ]; then
+  echo "==> download frontend ${FE_TAG} into prepack cache (wanted=${FE_TAG}, cached=${CACHED_FE_TAG:-none})"
+  rm -f "${FE_ZIP}" "${FE_ZIP}.partial" \
+    "${PROJECT_PREPACK}/frontend-dist.zip" "${PROJECT_PREPACK}/frontend-dist.zip.partial" 2>/dev/null || true
   FE_URL="https://github.com/jxxghp/MoviePilot-Frontend/releases/download/${FE_TAG}/dist.zip"
   download_cached "${FE_ZIP}" $(github_urls "${FE_URL}")
   echo "${FE_TAG}" > "${FE_VER_FILE}"
@@ -377,8 +380,7 @@ if [ ! -f "${FE_ZIP}" ]; then
 fi
 
 if [ -f "${FE_ZIP}" ]; then
-  echo "==> install frontend from cached dist.zip"
-  FE_TAG="$(tr -d '[:space:]' < "${FE_VER_FILE}" 2>/dev/null || true)"
+  echo "==> install frontend from cached dist.zip (${FE_TAG})"
   "${LOCAL_PYBIN}" - <<PY
 from pathlib import Path
 import importlib.util
@@ -401,11 +403,49 @@ else
   ./moviepilot install frontend --config-dir "${CONFIG_DIR}"
 fi
 
+# Invalidate resources zip when MoviePilot-Resources main HEAD moves.
+RES_REV_FILE="${CACHE_DIR}/resources-rev.txt"
+RES_URL="https://github.com/jxxghp/MoviePilot-Resources/archive/refs/heads/main.zip"
+RES_HEAD_SHA="$(
+  GITHUB_TOKEN="${GITHUB_TOKEN:-}" "${LOCAL_PYBIN}" - <<'PY' 2>/dev/null || true
+import json, os, urllib.request
+url = "https://api.github.com/repos/jxxghp/MoviePilot-Resources/git/refs/heads/main"
+req = urllib.request.Request(
+    url,
+    headers={
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "moviepilot-fnos-prepack",
+    },
+)
+token = os.environ.get("GITHUB_TOKEN", "").strip()
+if token:
+    req.add_header("Authorization", f"Bearer {token}")
+try:
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        print(json.load(resp)["object"]["sha"])
+except Exception:
+    print("")
+PY
+)"
+RES_CACHED_SHA="$(tr -d '[:space:]' < "${RES_REV_FILE}" 2>/dev/null || true)"
+if [ -z "${RES_HEAD_SHA}" ]; then
+  echo "==> resources HEAD lookup failed; reuse cache if present"
+elif [ ! -f "${RES_ZIP}" ] || [ -z "${RES_CACHED_SHA}" ] || [ "${RES_CACHED_SHA}" != "${RES_HEAD_SHA}" ]; then
+  echo "==> refresh resources (wanted=${RES_HEAD_SHA:0:12}, cached=${RES_CACHED_SHA:-none})"
+  rm -f "${RES_ZIP}" "${RES_ZIP}.partial" \
+    "${PROJECT_PREPACK}/resources-main.zip" "${PROJECT_PREPACK}/resources-main.zip.partial" \
+    "${RES_REV_FILE}" "${PROJECT_PREPACK}/resources-rev.txt" 2>/dev/null || true
+fi
+
 if [ ! -f "${RES_ZIP}" ]; then
   echo "==> download resources main.zip into prepack cache"
-  RES_URL="https://github.com/jxxghp/MoviePilot-Resources/archive/refs/heads/main.zip"
   download_cached "${RES_ZIP}" $(github_urls "${RES_URL}")
+  if [ -n "${RES_HEAD_SHA}" ]; then
+    echo "${RES_HEAD_SHA}" > "${RES_REV_FILE}"
+    echo "${RES_HEAD_SHA}" > "${PROJECT_PREPACK}/resources-rev.txt"
+  fi
   persist_prepack_file "${RES_ZIP}"
+  [ -f "${RES_REV_FILE}" ] && persist_prepack_file "${RES_REV_FILE}"
 fi
 
 if [ -f "${RES_ZIP}" ]; then
@@ -460,10 +500,13 @@ test -x "${LOCAL_SERVER}/venv/bin/uv"
 test -f "${LOCAL_SERVER}/public/version.txt"
 test -f "${LOCAL_SERVER}/public/service.js"
 
-echo "==> apply fnOS gateway overlay + SSO bootstrap"
+# Rewrite absolute /api|/assets paths BEFORE injecting SSO bootstrap.
+# Bootstrap embeds a full "{prefix}/api/v1/..." URL; running rewrite after
+# inject used to double the gateway prefix and break free-login.
+bash "${SCRIPT_DIR}/rewrite-public-prefix.sh" "${LOCAL_SERVER}/public" "${GATEWAY_PREFIX:-/app/moviepilot}" || true
+echo "==> apply fnOS gateway overlay + SSO bootstrap + native helpers"
 PACK_ROOT="${PACK_ROOT}" GATEWAY_PREFIX="${GATEWAY_PREFIX:-/app/moviepilot}" \
   bash "${SCRIPT_DIR}/apply-fnos-gateway.sh" "${LOCAL_SERVER}"
-bash "${SCRIPT_DIR}/rewrite-public-prefix.sh" "${LOCAL_SERVER}/public" "${GATEWAY_PREFIX:-/app/moviepilot}" || true
 
 if [ -n "${WORK}" ]; then
   echo "==> copy artifacts back into pack"
@@ -477,10 +520,21 @@ if [ -n "${WORK}" ]; then
     rm -rf "${SERVER}/app/application/site"
     cp -a "${LOCAL_SERVER}/app/application/site" "${SERVER}/app/application/site"
   fi
-  # Overlay endpoint lives under app/; copy patched trees back.
-  mkdir -p "${SERVER}/app/api/endpoints"
+  # Overlay endpoint + native helpers live under app/; copy patched trees back.
+  mkdir -p "${SERVER}/app/api/endpoints" "${SERVER}/app/modules/filemanager/storages"
   cp -a "${LOCAL_SERVER}/app/api/endpoints/fnos_gateway.py" "${SERVER}/app/api/endpoints/fnos_gateway.py"
   cp -a "${LOCAL_SERVER}/app/api/routers.py" "${SERVER}/app/api/routers.py"
+  if [ -f "${LOCAL_SERVER}/fnos_native.py" ]; then
+    cp -a "${LOCAL_SERVER}/fnos_native.py" "${SERVER}/fnos_native.py"
+  fi
+  if [ -f "${LOCAL_SERVER}/app/modules/filemanager/storages/local.py" ]; then
+    cp -a "${LOCAL_SERVER}/app/modules/filemanager/storages/local.py" \
+      "${SERVER}/app/modules/filemanager/storages/local.py"
+  fi
+  if [ -f "${LOCAL_SERVER}/watch-restart.sh" ]; then
+    cp -a "${LOCAL_SERVER}/watch-restart.sh" "${SERVER}/watch-restart.sh"
+    chmod +x "${SERVER}/watch-restart.sh" || true
+  fi
 fi
 
 rm -rf "${PACK_ROOT}/.prepack-home" "${PACK_ROOT}/.prepack-config" "${PACK_ROOT}/.prepack-cache-uv" 2>/dev/null || true

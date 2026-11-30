@@ -50,6 +50,23 @@ chmod +x "${APP_DIR}/moviepilot" 2>/dev/null || true
 chmod +x "${PYTHON_BIN}" 2>/dev/null || true
 chmod -R a+rX "${TRIM_APPDEST}/runtime/python" 2>/dev/null || true
 
+CMD_DIR="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck disable=SC1091
+. "${CMD_DIR}/environment" 2>/dev/null || true
+# shellcheck disable=SC1091
+. "${CMD_DIR}/authorization" 2>/dev/null || true
+prepare_native_environment 2>/dev/null || true
+publish_authorized_paths 2>/dev/null || true
+
+# Stage runtime helpers into server tree for first start.
+if [ -f "${CMD_DIR}/../resources/fnos_native.py" ]; then
+  cp -a "${CMD_DIR}/../resources/fnos_native.py" "${APP_DIR}/fnos_native.py" 2>/dev/null || true
+fi
+if [ -f "${CMD_DIR}/../resources/watch-restart.sh" ]; then
+  cp -a "${CMD_DIR}/../resources/watch-restart.sh" "${APP_DIR}/watch-restart.sh" 2>/dev/null || true
+  chmod +x "${APP_DIR}/watch-restart.sh" 2>/dev/null || true
+fi
+
 cat > "${APP_DIR}/.moviepilot.env" <<EOF
 CONFIG_DIR=${CONFIG_DIR}
 MOVIEPILOT_CONFIG_DIR=${CONFIG_DIR}
@@ -57,6 +74,9 @@ CLOAKBROWSER_CACHE_DIR=${CORE_DIR}
 NGINX_PORT=${TRIM_SERVICE_PORT:-3000}
 PORT=${MOVIEPILOT_API_PORT:-3001}
 TZ=${TZ:-Asia/Shanghai}
+HOME=${HOME:-}
+TMPDIR=${TMPDIR:-/tmp}
+MOVIEPILOT_ALLOWED_PATHS_FILE=${TRIM_PKGVAR:-/tmp}/.accessible_paths
 EOF
 
 # Mark that bootstrap is still needed on first start.

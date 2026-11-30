@@ -4,15 +4,16 @@
 
 ## 版本号
 
-- **本体**（`version.py`）：与上游发布一致，如 `v3.2.13`。
-- **飞牛 FPK**（`fnos/manifest`）：`{上游去掉 v}-{迭代}`  
-  - 对齐新上游后首包：`3.2.13-1`  
-  - 只改本目录再打：`3.2.13-2`…  
-  - 下次对齐 `v3.2.14`：重置为 `3.2.14-1`
-- 打包脚本 `scripts/bump-version.js` 只递增 `-` 后的迭代号。
+详见 **[`VERSIONING.md`](./VERSIONING.md)**（自己打包必读）。
+
+- **本体**（`version.py`）：与上游发布一致，如 `v3.2.17`。
+- **飞牛 FPK**（`fnos/manifest`）：`{上游}-{迭代}`，如 `3.2.17-1`  
+  - 对齐新上游首包：`3.2.17-1`；只改 fnos 再打：`-2`、`-3`…  
+  - **必须高于 NAS 已装版本**（同号会拒装，与格式无关）
+- 打包脚本 `scripts/bump-version.js` 只递增 `-` 后迭代号。
 - 历史 `0.2.x` 为早期自研序号，已废弃。
 
-当前目标上游：**v3.2.13**；当前 FPK：**3.2.13-1**。
+当前目标上游：**v3.2.17**；当前 FPK：**3.2.17-1**（会话刷新 / HOME·授权快照 / 启动监督）。
 
 ## 我们做了什么
 
@@ -25,16 +26,21 @@
 | 继承管理员 | `X-Trim-Isadmin=true` → MoviePilot `is_superuser`（头像显示「管理员」）；普通飞牛用户为「普通用户」 |
 | 普通用户默认可订阅 | SSO 建号时写入 `discovery/search/subscribe` 等权限；避免「接口有订阅、页面看不到」 |
 | SSO 会话同步 | `index.html` bootstrap 每次刷新 `localStorage` 的 `auth` **和** `user`（含 permissions） |
+| 站点认证后不踢登录 | `MoviePilotFnos.refreshSession` + 前端 soft-reset 拦截；网关路径剥离冲突的 `Authorization` |
+| HOME / 授权目录 | 使用 `TRIM_PKGHOME`/`TRIM_PKGTMP`；`config_callback` 原子刷新 `.accessible_paths` |
+| 启动监督 | 启动页在上游未就绪时自动刷新；资源更新崩溃后 watcher 自动重启一次 |
 | 插件依赖可用 | 预打包把 `uv` 放进 `venv/bin`，安装即用，不必再找系统 uv |
 | 自带运行时 | 包内 Python 3.14 + 预装 deps/frontend/resources/cloakbrowser |
 
 相关代码主要在：
 
 - `overlays/fnos_gateway.py` — `/api/v1/fnos/gateway-session`
-- `app/gateway/server.js` — sock 反代、透传 Trim Header
-- `scripts/apply-fnos-gateway.sh` — 注入前端免登 bootstrap
+- `resources/fnos_native.py` — 授权目录检查 / 重启标记
+- `resources/watch-restart.sh` — 资源更新后自动重启一次
+- `app/gateway/server.js` — sock 反代、启动中加载页、透传 Trim Header
+- `scripts/apply-fnos-gateway.sh` — 注入免登 bootstrap + 会话刷新补丁
 - `scripts/prepack-deps.sh` — 预装依赖并烘焙 `uv`
-- `cmd/main` — 启停 loopback MP + gateway
+- `cmd/main` + `environment` + `authorization` — 启停、HOME、授权快照
 
 > 头像里的「普通用户 / 管理员」只表示是否超管，不等于有没有订阅权限。普通用户在修好权限后应能看到**自己的**订阅；超管可看全部。
 
@@ -63,7 +69,7 @@
 
 产物：
 
-- `releases/moviepilot-<ver>.fpk`（版本化，如 `moviepilot-3.2.13-1.fpk`）
+- `releases/moviepilot-<ver>.fpk`（如 `moviepilot-3.2.17-1.fpk`）
 - `moviepilot.fpk`（最新副本，方便安装）
 
 流程：版本自增 → 拉 Python 运行时 → 组装 `fnos/app/server` → SSH 上传 → 飞牛机 **预装 deps/frontend/resources/cloakbrowser** → `fnpack --nosign` → 写入 `releases/`。
