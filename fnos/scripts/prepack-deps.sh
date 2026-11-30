@@ -500,10 +500,12 @@ test -x "${LOCAL_SERVER}/venv/bin/uv"
 test -f "${LOCAL_SERVER}/public/version.txt"
 test -f "${LOCAL_SERVER}/public/service.js"
 
-# Rewrite absolute /api|/assets paths BEFORE injecting SSO bootstrap.
-# Bootstrap embeds a full "{prefix}/api/v1/..." URL; running rewrite after
-# inject used to double the gateway prefix and break free-login.
+echo "==> rewrite absolute /api /assets roots BEFORE SSO bootstrap inject"
+# Must run before apply-fnos-gateway: sed would otherwise turn
+#   prefix + "/api/v1/fnos/gateway-session"
+# into a doubled /app/moviepilot/app/moviepilot/... URL and break SSO.
 bash "${SCRIPT_DIR}/rewrite-public-prefix.sh" "${LOCAL_SERVER}/public" "${GATEWAY_PREFIX:-/app/moviepilot}" || true
+
 echo "==> apply fnOS gateway overlay + SSO bootstrap + native helpers"
 PACK_ROOT="${PACK_ROOT}" GATEWAY_PREFIX="${GATEWAY_PREFIX:-/app/moviepilot}" \
   bash "${SCRIPT_DIR}/apply-fnos-gateway.sh" "${LOCAL_SERVER}"

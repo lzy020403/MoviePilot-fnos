@@ -11,7 +11,9 @@ if [ ! -d "${PUBLIC}" ]; then
 fi
 echo "==> rewrite-public-prefix ${PREFIX} (best-effort)"
 # Only touch files that clearly use absolute /api/v1 or /assets from site root.
-find "${PUBLIC}" -type f \( -name '*.js' -o -name '*.css' -o -name '*.html' \) -print0 \
+# Skip index.html: SSO bootstrap is injected there and must keep
+#   prefix + "/api/v1/..." (not "${PREFIX}/api/v1/...").
+find "${PUBLIC}" -type f \( -name '*.js' -o -name '*.css' -o -name '*.html' \) ! -name 'index.html' -print0 \
   | xargs -0 -r sed -i \
     -e "s|\"/api/v1/|\"${PREFIX}/api/v1/|g" \
     -e "s|'/api/v1/|'${PREFIX}/api/v1/|g" \

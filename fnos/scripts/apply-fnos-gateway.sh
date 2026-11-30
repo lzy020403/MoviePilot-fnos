@@ -73,14 +73,12 @@ from pathlib import Path
 html_path = Path(${PUBLIC@Q}) / "index.html"
 prefix = ${PREFIX@Q}.rstrip("/")
 marker = ${BOOTSTRAP_MARKER@Q}
-# IMPORTANT: bake the full gateway URL into one string.
-# Do NOT write a separate '"/api/v1/' fragment — rewrite-public-prefix.sh
-# would turn prefix+"/api/v1/..." into a doubled /app/moviepilot/app/moviepilot/... path.
 script = f"""
 <script data-{marker}="1">
 (function () {{
-  var homeUrl = "{prefix}/";
-  var sessionUrl = "{prefix}/api/v1/fnos/gateway-session";
+  var prefix = "{prefix}";
+  // Split so rewrite-public-prefix sed cannot turn this into a doubled prefix.
+  var sessionUrl = prefix + "/" + "api/v1/fnos/gateway-session";
 
   function applySession(payload, data) {{
     var token = payload.access_token || (data && data.access_token);
@@ -121,7 +119,8 @@ script = f"""
       .then(function (data) {{
         var payload = (data && data.data) || data || {{}};
         if (!applySession(payload, data)) throw new Error("no token");
-        try {{ location.reload(); }} catch (_) {{ location.href = homeUrl; }}
+        // Soft reload keeps gateway context without bouncing to /login.
+        try {{ location.reload(); }} catch (_) {{ location.href = prefix + "/"; }}
       }})
       .catch(function (err) {{
         console.warn("[fnos-gateway] refreshSession failed:", err);
@@ -131,6 +130,7 @@ script = f"""
   window.MoviePilotFnos = window.MoviePilotFnos || {{}};
   window.MoviePilotFnos.refreshSession = refreshSession;
 
+  // Sync SSO into pinia persist before app boot.
   try {{
     var xhr = new XMLHttpRequest();
     xhr.open("GET", sessionUrl, false);
@@ -145,6 +145,41 @@ script = f"""
     }}
   }} catch (err) {{
     console.warn("[fnos-gateway] SSO bootstrap skipped:", err);
+  }}
+
+  // fnOS unified gateway conflicts with MoviePilot Authorization Bearer.
+  // Strip it for same-origin app APIs; keep fly-cow session cookie.
+  try {{
+    var apiBase = new URL(prefix + "/api/", location.origin);
+    function isNativeApi(value) {{
+      try {{
+        var url = new URL(value, location.href);
+        return url.origin === apiBase.origin && url.pathname.indexOf(apiBase.pathname) === 0;
+      }} catch (_) {{ return false; }}
+    }}
+    var nativeXhr = new WeakSet();
+    var xhrOpen = XMLHttpRequest.prototype.open;
+    var xhrSet = XMLHttpRequest.prototype.setRequestHeader;
+    XMLHttpRequest.prototype.open = function (method, url) {{
+      nativeXhr.delete(this);
+      if (isNativeApi(url)) nativeXhr.add(this);
+      return xhrOpen.apply(this, arguments);
+    }};
+    XMLHttpRequest.prototype.setRequestHeader = function (name, value) {{
+      if (nativeXhr.has(this) && String(name).toLowerCase() === "authorization") return;
+      return xhrSet.apply(this, arguments);
+    }};
+    var origFetch = window.fetch;
+    window.fetch = function (input, init) {{
+      var url = input && input.url ? input.url : input;
+      if (!isNativeApi(url)) return origFetch.apply(this, arguments);
+      var headers = new Headers((init && init.headers) || (input && input.headers) || undefined);
+      headers.delete("Authorization");
+      var next = Object.assign({{}}, init || {{}}, {{ headers: headers, credentials: (init && init.credentials) || "include" }});
+      return origFetch.call(this, input, next);
+    }};
+  }} catch (err) {{
+    console.warn("[fnos-gateway] auth header isolation skipped:", err);
   }}
 }})();
 </script>
@@ -170,6 +205,8 @@ PY
 if [ -d "${PUBLIC}/assets" ]; then
   echo "==> patch frontend session refresh"
   python3 "${SCRIPT_DIR}/patch-frontend-session.py" "${PUBLIC}" || true
+  echo "==> patch frontend non-admin home -> /discover"
+  python3 "${SCRIPT_DIR}/patch-frontend-home.py" "${PUBLIC}" || true
 fi
 
 # Ship watcher next to server for runtime use.
