@@ -4,16 +4,15 @@
 
 ## 版本号
 
-详见 **[`VERSIONING.md`](./VERSIONING.md)**（自己打包必读）。
-
 - **本体**（`version.py`）：与上游发布一致，如 `v3.2.17`。
-- **飞牛 FPK**（`fnos/manifest`）：`{上游}-{迭代}`，如 `3.2.17-1`  
-  - 对齐新上游首包：`3.2.17-1`；只改 fnos 再打：`-2`、`-3`…  
-  - **必须高于 NAS 已装版本**（同号会拒装，与格式无关）
-- 打包脚本 `scripts/bump-version.js` 只递增 `-` 后迭代号。
+- **飞牛 FPK**（`fnos/manifest`）：`{上游去掉 v}-{迭代}`  
+  - 对齐新上游后首包：`3.2.17-1`  
+  - 只改本目录再打：`3.2.17-2`…  
+  - 下次对齐 `v3.2.14`：重置为 `3.2.14-1`
+- 打包脚本 `scripts/bump-version.js` 只递增 `-` 后的迭代号。
 - 历史 `0.2.x` 为早期自研序号，已废弃。
 
-当前目标上游：**v3.2.17**；当前 FPK：**3.2.17-2**（状态轻量探测，避免应用中心误报崩溃；watcher 加固）。
+当前目标上游：**v3.2.17**；当前 FPK：**3.2.17-3**（前端探活放宽 + watcher 自动拉起前端）。
 
 ## 我们做了什么
 
@@ -25,6 +24,7 @@
 | 飞牛免登（A1） | 网关注入 `X-Trim-Userid` / `X-Trim-Username` / `X-Trim-Isadmin`，签发 MoviePilot JWT |
 | 继承管理员 | `X-Trim-Isadmin=true` → MoviePilot `is_superuser`（头像显示「管理员」）；普通飞牛用户为「普通用户」 |
 | 普通用户默认可订阅 | SSO 建号时写入 `discovery/search/subscribe` 等权限；避免「接口有订阅、页面看不到」 |
+| 普通用户默认进探索 | 前端根路径非超管从 `/apps`（更多）改为 `/discover`（探索） |
 | SSO 会话同步 | `index.html` bootstrap 每次刷新 `localStorage` 的 `auth` **和** `user`（含 permissions） |
 | 站点认证后不踢登录 | `MoviePilotFnos.refreshSession` + 前端 soft-reset 拦截；网关路径剥离冲突的 `Authorization` |
 | HOME / 授权目录 | 使用 `TRIM_PKGHOME`/`TRIM_PKGTMP`；`config_callback` 原子刷新 `.accessible_paths` |
@@ -69,7 +69,7 @@
 
 产物：
 
-- `releases/moviepilot-<ver>.fpk`（如 `moviepilot-3.2.17-1.fpk`）
+- `releases/moviepilot-<ver>.fpk`（版本化，如 `moviepilot-3.2.17-1.fpk`）
 - `moviepilot.fpk`（最新副本，方便安装）
 
 流程：版本自增 → 拉 Python 运行时 → 组装 `fnos/app/server` → SSH 上传 → 飞牛机 **预装 deps/frontend/resources/cloakbrowser** → `fnpack --nosign` → 写入 `releases/`。
