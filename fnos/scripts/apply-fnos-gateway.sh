@@ -147,40 +147,8 @@ script = f"""
     console.warn("[fnos-gateway] SSO bootstrap skipped:", err);
   }}
 
-  // fnOS unified gateway conflicts with MoviePilot Authorization Bearer.
-  // Strip it for same-origin app APIs; keep fly-cow session cookie.
-  try {{
-    var apiBase = new URL(prefix + "/api/", location.origin);
-    function isNativeApi(value) {{
-      try {{
-        var url = new URL(value, location.href);
-        return url.origin === apiBase.origin && url.pathname.indexOf(apiBase.pathname) === 0;
-      }} catch (_) {{ return false; }}
-    }}
-    var nativeXhr = new WeakSet();
-    var xhrOpen = XMLHttpRequest.prototype.open;
-    var xhrSet = XMLHttpRequest.prototype.setRequestHeader;
-    XMLHttpRequest.prototype.open = function (method, url) {{
-      nativeXhr.delete(this);
-      if (isNativeApi(url)) nativeXhr.add(this);
-      return xhrOpen.apply(this, arguments);
-    }};
-    XMLHttpRequest.prototype.setRequestHeader = function (name, value) {{
-      if (nativeXhr.has(this) && String(name).toLowerCase() === "authorization") return;
-      return xhrSet.apply(this, arguments);
-    }};
-    var origFetch = window.fetch;
-    window.fetch = function (input, init) {{
-      var url = input && input.url ? input.url : input;
-      if (!isNativeApi(url)) return origFetch.apply(this, arguments);
-      var headers = new Headers((init && init.headers) || (input && input.headers) || undefined);
-      headers.delete("Authorization");
-      var next = Object.assign({{}}, init || {{}}, {{ headers: headers, credentials: (init && init.credentials) || "include" }});
-      return origFetch.call(this, input, next);
-    }};
-  }} catch (err) {{
-    console.warn("[fnos-gateway] auth header isolation skipped:", err);
-  }}
+  // Do NOT strip Authorization: MoviePilot frontend relies on Bearer from
+  // localStorage auth after SSO bootstrap. Stripping forces /login.
 }})();
 </script>
 """
