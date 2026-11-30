@@ -2,7 +2,11 @@
 # Publish fnOS authorized directory snapshot for MoviePilot LocalStorage checks.
 
 publish_authorized_paths() {
-  local snapshot="${TRIM_PKGVAR:?}/.accessible_paths"
+  # Status/stop may run without TRIM_PKGVAR; never abort the whole cmd/main.
+  if [ -z "${TRIM_PKGVAR:-}" ]; then
+    return 0
+  fi
+  local snapshot="${TRIM_PKGVAR}/.accessible_paths"
   local staged
   mkdir -p -- "$TRIM_PKGVAR" || return 1
   staged="$(mktemp "${snapshot}.XXXXXX")" || return 1

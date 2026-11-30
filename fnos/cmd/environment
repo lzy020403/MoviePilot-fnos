@@ -7,14 +7,19 @@ prepare_native_environment() {
     export HOME="${TRIM_PKGHOME}"
   elif [ -n "${TRIM_PKGVAR:-}" ]; then
     export HOME="${TRIM_PKGVAR}/home"
+  elif [ -n "${HOME:-}" ] && [ -w "${HOME}" ] 2>/dev/null; then
+    # Keep caller HOME only when writable (status often has /home/<app> unwritable).
+    true
   else
-    export HOME="${HOME:-/tmp/moviepilot-home}"
+    export HOME="/tmp/moviepilot-home"
   fi
 
   if [ -n "${TRIM_PKGTMP:-}" ]; then
     export TMPDIR="${TRIM_PKGTMP}"
+  elif [ -n "${TRIM_PKGVAR:-}" ]; then
+    export TMPDIR="${TRIM_PKGVAR}/tmp"
   else
-    export TMPDIR="${TRIM_PKGVAR:-/tmp}/tmp"
+    export TMPDIR="/tmp/moviepilot-tmp"
   fi
 
   export XDG_CACHE_HOME="${HOME}/.cache"
@@ -24,7 +29,14 @@ prepare_native_environment() {
   export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-${XDG_CACHE_HOME}/ms-playwright}"
 
   mkdir -p -- "$HOME" "$TMPDIR" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" \
-    "$CLOAKBROWSER_CACHE_DIR" "$PLAYWRIGHT_BROWSERS_PATH" || return 1
-  [ -w "$HOME" ] && [ -w "$TMPDIR" ] || return 1
+    "$CLOAKBROWSER_CACHE_DIR" "$PLAYWRIGHT_BROWSERS_PATH" 2>/dev/null || true
+  if [ ! -w "$HOME" ] || [ ! -w "$TMPDIR" ]; then
+    export HOME="/tmp/moviepilot-home"
+    export TMPDIR="/tmp/moviepilot-tmp"
+    export XDG_CACHE_HOME="${HOME}/.cache"
+    export XDG_CONFIG_HOME="${HOME}/.config"
+    export XDG_DATA_HOME="${HOME}/.local/share"
+    mkdir -p -- "$HOME" "$TMPDIR" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" || return 1
+  fi
   return 0
 }
