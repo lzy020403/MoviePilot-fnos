@@ -48,7 +48,6 @@ from app.application.transfer.workflow import (
 from app.chain.storage import StorageChain
 from app.chain.transfer.contract import _TransferOwnerBase
 from app.chain.transfer.format import build_failure_notification
-from app.domain import episode as episode_rules
 from app.domain.context import MediaInfo, MusicInfo
 from app.domain.meta.metabase import MetaBase
 from app.runtime.locks import downloader_task_locks
@@ -318,6 +317,10 @@ class TransferSettlementOwner(_TransferOwnerBase):
                     meta=cast(MetaBase, task.meta),
                     mediainfo=cast(Union[MediaInfo, MusicInfo], task.mediainfo),
                     transferinfo=transferinfo,
+                    episode_format=task.episode_format,
+                    episode_detail=task.episode_detail,
+                    episode_offset=task.episode_offset,
+                    episode_part=task.episode_part,
                     transfer_history_oper=staging,
                 )
             return add_transfer_fail(
@@ -328,6 +331,10 @@ class TransferSettlementOwner(_TransferOwnerBase):
                 meta=cast(MetaBase, task.meta),
                 mediainfo=task.mediainfo,
                 transferinfo=transferinfo,
+                episode_format=task.episode_format,
+                episode_detail=task.episode_detail,
+                episode_offset=task.episode_offset,
+                episode_part=task.episode_part,
                 transfer_history_oper=staging,
             )
 
@@ -437,20 +444,13 @@ class TransferSettlementOwner(_TransferOwnerBase):
                     transferinfo.need_notify and (task.background or not task.manual)
                     and not self.runtime_config.transfer_success_notification_aggregation
             ):
-                se_str = None
-                if mediainfo.type == MediaType.TV:
-                    season_episodes = self.jobview.season_episodes(
-                        mediainfo, meta.begin_season
-                    )
-                    if season_episodes:
-                        se_str = f"{meta.season} {episode_rules.format_ranges(season_episodes)}"
-                    else:
-                        se_str = f"{meta.season}"
+                season_episodes = (self.jobview.season_episodes(mediainfo, meta.begin_season)
+                                   if mediainfo.type == MediaType.TV else [])
                 self.send_transfer_message(
                     meta=meta,
                     mediainfo=mediainfo,
                     transferinfo=transferinfo,
-                    season_episode=se_str,
+                    organized_episodes=season_episodes,
                     episodes_info=task.episodes_info,
                     username=task.username,
                 )
@@ -530,6 +530,10 @@ class TransferSettlementOwner(_TransferOwnerBase):
                         transferinfo=transferinfo,
                         retry_count=failure_count,
                         auto_paused=failure_count >= max_failed_retries(),
+                        episode_format=task.episode_format,
+                        episode_detail=task.episode_detail,
+                        episode_offset=task.episode_offset,
+                        episode_part=task.episode_part,
                         transfer_history_oper=writer,
                     ),
                     event_payload=event_payload,
@@ -590,6 +594,10 @@ class TransferSettlementOwner(_TransferOwnerBase):
                     meta=meta,
                     mediainfo=mediainfo,
                     transferinfo=transferinfo,
+                    episode_format=task.episode_format,
+                    episode_detail=task.episode_detail,
+                    episode_offset=task.episode_offset,
+                    episode_part=task.episode_part,
                     transfer_history_oper=writer,
                 ),
                 event_payload=event_payload,
@@ -761,7 +769,17 @@ class TransferSettlementOwner(_TransferOwnerBase):
                         mounted_filesystem_cache,
                     )
             ):
-                StorageChain().delete_media_file(t.fileitem, delete_self=False)
+                try:
+                    StorageChain().delete_media_file(t.fileitem, delete_self=False)
+                except Exception as cleanup_error:
+                    # 空源目录清理发生在成功结算与成功通知之后，失败只能记录，
+                    # 不能中断回调尾部的 AI 接管登记等收尾，也不能把已入库结果改判失败。
+                    logger.error(
+                        "清理整理后的空源目录失败：%s - %s",
+                        getattr(t.fileitem, "path", None),
+                        cleanup_error,
+                        exc_info=True,
+                    )
 
     def queue_failed_transfer_notification(
             self,
@@ -822,16 +840,20 @@ class TransferSettlementOwner(_TransferOwnerBase):
             history_exists: bool = True,
     ) -> None:
         """
-        当同一种子的任务都已结束且种子已完成下载时，回写下载器已整理标签。
+        当同一种子的内存任务全部成功、持久任务全部注销且下载完成时，回写已整理标签。
 
         "确认已完成"到"写入标签"整段持有 ``downloader_task_locks``：下载链在同一季包上追加新集时
         也持有这把锁。否则可能出现"这里刚确认完成 → 下载链追加了一个数据已齐的文件 → 这里写入标签"，
         下载器模块写标签后的复核看不到未完成文件，标签留下，追加的文件就再也不会进入下载器整理。
+
+        :param download_hash: 下载任务的 Hash；为空时不打标
+        :param downloader: 下载器实例名称
+        :param history_exists: 是否有足以确认整理结果的历史依据
         """
         if (
                 not history_exists
                 or not download_hash
-                or not self.jobview.is_torrent_done(download_hash)
+                or not self.jobview.is_torrent_success(download_hash)
         ):
             return
         with downloader_task_locks.hold({download_hash}):
@@ -843,10 +865,20 @@ class TransferSettlementOwner(_TransferOwnerBase):
                     f"种子 {download_hash} 尚未下载完成或状态未知，暂不设置已整理标签"
                 )
                 return
-            if not self.jobview.is_torrent_done(download_hash):
+            if not self.jobview.is_torrent_success(download_hash):
                 logger.debug(
-                    f"种子 {download_hash} 存在新登记的整理任务，暂不设置已整理标签"
+                    f"种子 {download_hash} 存在未成功的整理任务，暂不设置已整理标签"
                 )
+                return
+            try:
+                # 重启每次只回放部分文件，剩余文件及失败记录必须以持久层为准。
+                if self.transfer_admission_repository.has_torrent_tasks(
+                        download_hash=download_hash, downloader=downloader,
+                ):
+                    logger.debug(f"种子 {download_hash} 仍有未成功结算的持久整理任务，暂不设置已整理标签")
+                    return
+            except Exception as error:
+                logger.error(f"核实种子 {download_hash} 持久整理任务失败，暂不设置已整理标签：{error}")
                 return
             self.transfer_completed(hashs=download_hash, downloader=downloader)
             self._transfer_scan_size_records().pop((downloader, download_hash), None)

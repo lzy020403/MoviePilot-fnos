@@ -287,6 +287,12 @@ moviepilot setup --config-dir /path/to/moviepilot-config
   官方端点已公布的服务端联网搜索能力，第三方兼容端点不会被自动误判。
 - 下载目录按下载器内部路径原样保存，可用于远程下载器和路径映射；向导不会在本机解析或创建它。
   媒体库目录是 MoviePilot 本地路径，向导会确保其存在。
+  V3 的保存路径需位于已配置的下载目录内。Windows 下载目录可填写 `F:\downloads\qb`
+  或 `F:/downloads/qb`，提交时统一使用正斜杠；不能填写盘符相对路径或 `..`。
+  两端路径不同时，可在下载器路径映射中把 MoviePilot 的目录（如 `/downloads/nuc`）映射到
+  Windows 下载器目录 `F:\downloads\qb`，订阅选择 MoviePilot 一侧的目录。
+  仅提交远程下载任务不需要 SMB；如需 MoviePilot 整理下载文件，存储路径还需能够实际访问文件，
+  可使用已挂载目录或配置对应的 SMB 存储。
 - 用户站点认证
   可按需选择认证站点，并按站点要求填写用户名、UID、Passkey 等参数
 - 开机自启
@@ -525,6 +531,8 @@ moviepilot config set LYRICS_BATCH_TIMEOUT 120
 moviepilot config set LYRICS_PROVIDER_RETRY_MAX_WAIT 5
 moviepilot config set RMT_LYRICSEXT .lrc,.lyrics
 moviepilot config set MUSIC_METADATA_TO_SIMPLIFIED true
+moviepilot config set MUSIC_ARTIST_CANONICAL_NAME true
+moviepilot config set MUSIC_ARTIST_NAME_FALLBACK zh_then_latin
 moviepilot config set MUSIC_LYRICS_TO_SIMPLIFIED true
 moviepilot config set MUSIC_LOCAL_COVER_ENABLE true
 moviepilot config set MUSIC_COVER_FILE_PATTERNS 'cover.jpg,folder.jpg,front.jpg,*.png'
@@ -532,6 +540,16 @@ moviepilot config set MUSIC_RELEASE_REGION_PRIORITY CN,TW,HK
 moviepilot config set MUSIC_RELEASE_SCRIPT_PRIORITY Hans,Hant,Latn
 moviepilot config set MUSIC_TRACK_MATCH fallback_ignore_duration
 ```
+
+音乐总开关 `MUSIC_ENABLE` 默认开启，可在网页“设定 → 高级设置 → 媒体”维护，也可使用
+`moviepilot config set MUSIC_ENABLE false` 关闭。保存后立即停止接纳音乐搜索、订阅、推荐、整理及音乐库同步，
+网页和原生 App 隐藏音乐入口、来源及专属设置；已保存的订阅、历史和配置保留，重新开启后恢复使用。
+默认关闭时纯音乐 PT 站点访问也被屏蔽，混合站点的影视功能保持可用。
+如需继续签到和刷新账号状态，可在同一页面开启“关闭音乐后保留站点访问”，或设置
+`moviepilot config set MUSIC_SITE_ACCESS_ENABLE true`。该选项默认关闭，保存后立即生效；
+它允许已接入的纯音乐站点继续访问，不会开启音乐搜索、订阅、下载、整理及音乐库同步。
+CookieCloud 不自动探测或添加纯音乐站点，也不会重新创建已停用站点；需要音乐站点时请手工添加。
+插件通过宿主模块及网络 SDK 调用时遵循相同约束；自行使用第三方网络库的插件需单独停用相关任务。
 
 `MUSIC_LOCAL_COVER_ENABLE` 开启时，下载器监控和文件系统监控的自动音乐整理会同步同目录中
 符合 `MUSIC_COVER_FILE_PATTERNS` 的封面，再由刮削按在线优先、本地回退的顺序写入音轨。
@@ -555,9 +573,12 @@ moviepilot config describe API_TOKEN --show-secrets
 - `config keys` 显示配置项名称、类型和默认值
 - `ACOUSTID_API_KEY` 内置可用默认值，也可在前端“高级设置 - 媒体”或配置命令中覆盖；本地安装需要系统可执行路径中存在 Chromaprint `fpcalc`，官方 Docker 镜像已内置
 - `LRCLIB_BASE_URL` 默认使用官方实例，也可指向兼容 LRCLIB API 的自建实例；`LYRICS_BATCH_TIMEOUT` 限制单次专辑刮削的在线歌词总预算，`LYRICS_PROVIDER_RETRY_MAX_WAIT` 决定长 `Retry-After` 进入来源冷却而非阻塞批次
-- `AMLL_BASE_URL` 默认使用无需 API Key 的 AMLL TTML API，也可指向兼容原生接口的自建实例。来源优先按 ISRC 查询，再严格核对歌曲、艺术家及已有专辑信息；下载的 TTML 主唱时间轴转换为 Lyricsfile 和 LRC，限流时短暂冷却并让其他歌词来源继续处理
+- `AMLL_BASE_URL` 默认使用无需 API Key 的 AMLL TTML API，也可指向兼容原生接口的自建实例。来源优先按 ISRC 查询，再严格核对歌曲、艺术家及已有专辑信息；下载的 TTML 主唱时间轴转换为 Lyricsfile 和 LRC，兼容正文使用 `xmlns=""` 的歌词；限流时短暂冷却并让其他歌词来源继续处理
 - `THEAUDIODB_API_KEY` 用于音乐元数据及纯文本歌词兜底，默认 `123` 为官方公开 V1 Key；额外歌词来源可通过插件提供，接入方式见[歌词插件开发说明](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/docs/faq/21-register-lyrics-provider.md)
 - `MUSIC_METADATA_TO_SIMPLIFIED` 默认开启；开启后会将在线识别及本地标签、CUE 整理中的曲名、艺术家、专辑和分类等标准音乐元数据转换为简体中文，命名与音频标签使用同一结果，不转换歌词、来源原始响应或音乐身份标识。关闭后保留原文；已有音频标签需要按刮削策略重新写入
+- `MUSIC_ARTIST_CANONICAL_NAME` 默认关闭；开启后，音乐整理会先按 MusicBrainz Artist 规范名归一艺人，再应用繁转简。已知 MusicBrainz ID 优先用于精确查询；其他来源按规范名或别名精确匹配，存在歧义或服务不可用时保留原名。艺人映射会持久化复用；多艺人专辑的 `ALBUMARTIST` 取首位艺人，完整合作艺人仍保留在 `ARTIST`。该开关可能增加 MusicBrainz 请求与整理耗时。
+- 支持「主名（括号别名或说明）」署名，含全角和嵌套圆括号。整名优先，主名须唯一命中；括号若命中另一身份则保留原名，只有 MusicBrainz 明确记录的所属团体可作为说明。括号不成对、主名过短或查询未完成时不做弱回退。确认后保存完整来源署名，继续沿用显示名策略和人工覆盖；已有目录不会自动合并，需重新整理。
+- `MUSIC_ARTIST_NAME_FALLBACK` 控制规范名为非汉字、非拉丁文字时的显示别名选择：`zh_then_latin`（默认）优先中文再拉丁，`latin_then_zh` 优先拉丁再中文，`none` 保留规范名。汉字和拉丁规范名始终优先保留。MusicBrainz 别名按语言、别名类型、primary、长度和字典序稳定排序；`musicartistalias.display_name` 可存放单个艺人的人工覆盖显示名。
 - `MUSIC_COVER_FILE_PATTERNS` 控制同目录音乐封面的文件名匹配与选择顺序，逗号分隔、大小写不敏感；附加文件整理和内嵌封面回退共用此配置
 - `RMT_LYRICSEXT` 控制目录监控、工作流扫描和整理链识别的歌词文件后缀，逗号分隔，默认 `.lrc`；音乐仍兼容历史 `.txt` 和 `.lyricsfile.yaml` 旁挂文件
 - `MUSIC_LYRICS_TO_SIMPLIFIED` 默认关闭，独立控制生成的 `.lrc` / `.txt` 歌词正文转简体；时间轴、LRC 标签及来源 Lyricsfile 保持原样。已有歌词仍遵循原刮削策略，需要转换时选择“总是刮削”重新刮削
@@ -605,10 +626,32 @@ docker compose start <service>
 - SQLite 使用在线备份 API，PostgreSQL 使用镜像内置的 `pg_dump` custom format
 - SQLite 插件自有数据库会在创建宿主备份时同步备份到 `database_backup/plugins/<插件ID>/`，文件名格式为 `<插件ID>_<插件版本>_sqlite_<时间>.db`
 - PostgreSQL 插件自有数据库使用独立 schema；插件建库会校验当前账号的 schema 使用和建表权限，权限不足时插件不会进入运行态
-- 源码部署使用 PostgreSQL 时，宿主机需安装 `pg_dump` 和 `pg_restore` 并加入 `PATH`；Docker 镜像已内置
+- PostgreSQL 备份和还原优先使用同主版本客户端。镜像提供 PostgreSQL 16 和 18 客户端。当默认客户端为 17 或以上且找不到同主版本工具时，PostgreSQL 12 至 15 使用镜像内的 16 客户端。源码部署需安装相应的 `pg_dump` 和 `pg_restore`，并让 MoviePilot 能从 `PATH` 或系统安装目录找到工具。
+- PostgreSQL 归档校验只检查归档目录。切换前应在隔离空库实际还原一次。升级后的库可能包含旧归档未记录的表，回退到旧结构应恢复到空库。
 - 默认目录为配置目录下的 `database_backup/`，可通过 `DB_BACKUP_PATH` 调整
 - 备份、列举和校验可独立通过 CLI 执行
 - 还原会覆盖当前数据库，执行前必须停止 MoviePilot；运行中的 Web API 和插件 SDK 不提供还原入口
+
+## SQLite 离线压缩
+
+定时清理删除过期记录后，SQLite 会在主库内复用释放的页。需要缩小 `user.db` 时，先创建并校验
+数据库备份，停止 MoviePilot 及使用同一文件的其他进程，在主库所在磁盘预留约两倍当前主库大小
+的空闲空间，再执行压缩。
+
+```shell
+moviepilot database compact --confirm
+```
+
+命令独占当前配置目录中的 `user.db`，报告压缩前后的字节数。仍有活跃连接占用数据库时会退出，
+可待相关进程关闭后重试。本地源码部署也可用项目虚拟环境执行 `python -m app.cli database compact --confirm`。
+
+Docker Compose 部署应沿用原服务的环境变量和 `/config` 挂载。
+
+```shell
+docker compose stop <service>
+docker compose run --rm --no-deps --entrypoint moviepilot <service> database compact --confirm
+docker compose start <service>
+```
 
 ## Tool 命令
 

@@ -2,12 +2,14 @@
 订阅候选批次与无损索引合同测试。
 """
 
+import copy
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 
-from app.application.subscription.candidates import CandidateIndex
+from app.application.subscription import candidates as candidates_module
+from app.application.subscription.candidates import CandidateIndex, PackedMatchCandidate
 from app.application.subscription.contract import SubscriptionSnapshot
 from app.application.subscription.facts import FreshFactLease
 from app.chain.subscribe import match as subscribe_match
@@ -147,7 +149,8 @@ def test_refresh_returns_complete_cache_with_new_candidates():
         return {}
 
     with (
-        patch.object(chain, "load_cache", side_effect=_load_cache),
+        patch.object(chain, "_load_snapshot", side_effect=lambda filename, *_args: SimpleNamespace(
+            cache=_load_cache(filename), digest=None)),
         patch.object(chain, "rss", return_value=[duplicate, fresh]),
         patch.object(chain, "save_cache"),
         patch("app.chain.torrents.SitesHelper", return_value=sites_helper),
@@ -228,6 +231,43 @@ def test_candidate_index_custom_words_preserve_complete_candidate_set():
     assert routed == candidates
 
 
+@pytest.mark.parametrize("custom_words", [None, "旧标题 => 新标题"])
+def test_packed_match_preserves_candidate_routes_and_delays_decoding(custom_words, monkeypatch):
+    """
+    保守路由顺序不变，只在常规匹配的目标重新识别后排除已知冲突身份。
+    """
+    candidates = {
+        "example.com": [
+            _context("目标剧集 S01E01", media_id="100"),
+            _context("识别到其他剧集 S01E01", media_id="200"),
+            _context("未知身份 S01E01", meta_media_id="300"),
+            _context("错季 S02E01", media_id="100", season=2),
+        ],
+        "ignored.example": [_context("目标剧集 S01E01", media_id="100")],
+    }
+    subscribe = _subscribe(custom_words=custom_words)
+    scope = {"example.com"}
+    packed = {domain: [PackedMatchCandidate.from_context(row) for row in rows]
+              for domain, rows in candidates.items()}
+    parts = CandidateIndex(packed).route_for_match(subscribe, domains=scope)
+    legacy = CandidateIndex(candidates).route_for_match(subscribe, domains=scope)
+
+    assert list(parts) == list(legacy)
+    assert [row.unpack().torrent_info.title for row in parts["example.com"]] == [
+        row.torrent_info.title for row in legacy["example.com"]
+    ]
+    restore = Mock(wraps=PackedMatchCandidate.unpack)
+    monkeypatch.setattr(PackedMatchCandidate, "unpack", lambda record: restore(record))
+    target = candidates["example.com"][0].media_info
+    result = list(subscribe_match._restore_match_contexts(
+        parts["example.com"], target, use_custom_words=bool(custom_words),
+    ))
+
+    expected = legacy["example.com"] if custom_words else [legacy["example.com"][0], legacy["example.com"][2]]
+    assert [row.torrent_info.title for row in result] == [row.torrent_info.title for row in expected]
+    assert restore.call_count == len(expected)
+
+
 def test_candidate_index_target_scale_avoids_subscription_candidate_product():
     """
     200 条订阅与 1000 候选只检查命中身份位置，并按唯一媒体合并事实读取。
@@ -285,3 +325,22 @@ def test_candidate_index_target_scale_avoids_subscription_candidate_product():
     assert len(fact_loads) == media_count
     assert lease.loads == media_count
     assert lease.hits == subscription_count - media_count
+
+
+def test_select_cache_candidates_copies_only_matched_contexts(monkeypatch):
+    """
+    逐订阅筛选缓存候选时只深拷贝命中项，未命中的候选不产生副本。
+    """
+    candidates = {
+        "site.example": [
+            _context(f"其他剧集 S01E{index:02d}", media_id=str(200 + index)) for index in range(10)
+        ] + [_context("目标剧集 S01E01", media_id="100")],
+    }
+    deepcopy = Mock(side_effect=copy.deepcopy)
+    monkeypatch.setattr(candidates_module.copy, "deepcopy", deepcopy)
+
+    selected = CandidateIndex(candidates).select_cache_candidates(_subscribe())
+
+    assert [context.torrent_info.title for context in selected] == ["目标剧集 S01E01"]
+    assert selected[0] is not candidates["site.example"][-1]
+    assert deepcopy.call_count == 1

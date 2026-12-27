@@ -12,7 +12,7 @@ from app.db.base import Base, get_id_column
 
 class SubscribeActivity(Base):
     """
-    以独立订阅标识保存活动，完成或删除活动订阅不级联丢失历史。
+    以独立订阅标识保存活动，由当前订阅或完成历史共同维持归属。
     """
 
     id = get_id_column()
@@ -27,5 +27,8 @@ class SubscribeActivity(Base):
     details: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     tracking: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
 
-    __table_args__ = (Index("ix_subscribeactivity_key_event", "activity_key", "event_id"),
-                      Index("ix_subscribeactivity_key_time", "activity_key", "started_at", "id"))
+    __table_args__ = (
+        Index("ix_subscribeactivity_key_event", "activity_key", "event_id"),
+        Index("ix_subscribeactivity_key_time", "activity_key", "started_at", "id"),
+        Index("ix_subscribeactivity_status_finished_id", "status", "finished_at", "id"),
+    )

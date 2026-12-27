@@ -13,7 +13,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, inspect, text
 
-from app.adapters.external.server import MoviePilotServerHelper
+from app.adapters.external.server import MoviePilotServerHelper, PushRelayError, RelayFieldRejectedError
 from app.api.dependencies.auth import get_current_active_user
 from app.api.endpoints import notification
 from app.modules.apppush import AppPushModule
@@ -109,6 +109,107 @@ def test_apppush_preserves_poster_and_keeps_invalid_images_out_of_relay(monkeypa
     assert payload["title"] == message.title and payload["body"] == message.text and payload["route"] == "/history"
     assert payload.get("image") == expected
     assert ("image" in payload) == (expected is not None)
+
+
+@pytest.mark.parametrize(("icon", "expected"), [
+    ("site:12", "site:12"),
+    ("plugin:Paramount+_A.png", "plugin:Paramount+_A.png"),
+    ("https://icons.test/plugin.png", "https://icons.test/plugin.png"),
+    ("site:0", None),
+    ("site:abc", None),
+    ("plugin:../secret.png", None),
+    ("plugin:", None),
+    ("data:image/png;base64,AA", None),
+    ("https://user:secret@icons.test/plugin.png", None),
+    ("https://icons.test/a b.png", None),
+    ("https://icons.test/" + "a" * 2048, None),
+    (None, None),
+])
+def test_apppush_forwards_only_resolvable_source_icons(monkeypatch, icon, expected):
+    """
+    来源图标与海报并存交接；格式不合法的图标引用被忽略且不阻断正文。
+    """
+    conf = NotificationConf(name="App", type="apppush", enabled=True, switchs=["站点"])
+    module = AppPushModule.__new__(AppPushModule)
+    module._channel = NotificationChannel.AppPush
+    module._configs = {conf.name: conf}
+    calls = []
+    monkeypatch.setattr(module, "get_configs", lambda: {conf.name: conf})
+    monkeypatch.setattr(module, "_request", lambda *args: calls.append(args) or {"accepted": 1})
+    message = Message(mtype=MessageType.SiteMessage, targets={"apppush": "a" * 32}, title="站点消息",
+                      text="正文", poster="https://images.test/poster.jpg", icon=icon)
+    message.set_notification_route_scope("user")
+    module.post_message(message)
+    assert len(calls) == 1
+    payload = calls[0][3]
+    assert payload["title"] == "站点消息" and payload["body"] == "正文"
+    assert payload["image"] == "https://images.test/poster.jpg"
+    assert payload.get("icon") == expected
+    assert ("icon" in payload) == (expected is not None)
+
+
+@pytest.mark.parametrize(("responses", "expected", "attempts"), [
+    ([RelayFieldRejectedError("字段拒绝"), {"total": 1, "accepted": 1}], ("confirmed", None), 2),
+    ([RelayFieldRejectedError("字段拒绝"), RelayFieldRejectedError("仍然拒绝")],
+     ("permanent_failure", "relay_rejected"), 2),
+    ([PushRelayError("限流", 429, 7)], ("retryable_failure", "rate_limited", None, 7), 1),
+    ([ValueError("结果未知")], ("unknown", "relay_unconfirmed"), 1),
+])
+def test_apppush_icon_fallback_preserves_tracked_delivery_status(monkeypatch, responses, expected, attempts):
+    """
+    来源图标兼容重试保留最终投递状态，限流及未知结果不因可选字段而重复发送。
+    """
+    module = AppPushModule.__new__(AppPushModule)
+    conf = NotificationConf(name="App", type="apppush", enabled=True)
+    payload = {"owner": "a" * 32, "title": "测试", "body": "正文", "route": "/", "icon": "https://icons.test/a.png"}
+    calls = []
+    outcomes = iter(responses)
+
+    def request(_conf, _method, _path, body):
+        """
+        记录真实请求体并依序模拟服务端明确拒绝、确认或未知结果。
+        """
+        calls.append(dict(body))
+        outcome = next(outcomes)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(module, "_request", request)
+    assert module._submit_tracked(conf, payload) == expected
+    assert len(calls) == attempts
+    assert "icon" in payload and "icon" in calls[0]
+    if attempts == 2:
+        assert calls[1] == {key: value for key, value in payload.items() if key != "icon"}
+
+
+def test_apppush_resends_without_icon_when_relay_rejects_the_field(monkeypatch):
+    """
+    旧版 Server 以 422 拒绝来源图标时去掉图标重发一次；没有图标的拒绝不重试。
+    """
+    conf = NotificationConf(name="App", type="apppush", enabled=True, switchs=["站点"])
+    module = AppPushModule.__new__(AppPushModule)
+    module._channel = NotificationChannel.AppPush
+    module._configs = {conf.name: conf}
+    calls = []
+
+    def request(_conf, _method, _path, payload):
+        """
+        模拟只认识旧字段的 Server：带图标即拒绝，其余接受。
+        """
+        calls.append(dict(payload))
+        if "icon" in payload or payload["title"] == "非法":
+            raise RelayFieldRejectedError("私有通知服务请求失败（422）")
+        return {"accepted": 1}
+
+    monkeypatch.setattr(module, "get_configs", lambda: {conf.name: conf})
+    monkeypatch.setattr(module, "_request", request)
+    for title, icon in (("站点消息", "site:12"), ("非法", None)):
+        message = Message(mtype=MessageType.SiteMessage, targets={"apppush": "a" * 32}, title=title, text="正文", icon=icon)
+        message.set_notification_route_scope("user")
+        module.post_message(message)
+    assert [("icon" in call, call["title"]) for call in calls] == [(True, "站点消息"), (False, "站点消息"), (False, "非法")]
+    assert calls[1]["body"] == "正文" and calls[1]["route"] == "/?shotcut=message"
 
 
 @pytest.mark.parametrize("scope", [None, "user", "admin", "all"])
@@ -221,6 +322,65 @@ def test_device_management_endpoint_reaches_private_relay_without_exposing_key(m
     assert module.channel_manage("Telegram", "status", owner=owner) is None
     assert module.channel_manage("AppPush", "status", owner="")["success"] is False
     assert module.channel_manage("AppPush", "unsupported", owner=owner)["success"] is False
+
+
+def test_harmony_device_management_keeps_provider_and_account_scoped(monkeypatch):
+    """
+    鸿蒙安装使用独立存量兼容接口，测试只转发当前账号的指定设备。
+    """
+    owner = "a" * 32
+    installation = "1" * 32
+    conf = NotificationConf(name="private", type="apppush", enabled=True)
+    module = AppPushModule.__new__(AppPushModule)
+    calls = []
+    accepted = True
+
+    def relay(_configuration, method, path, payload):
+        """
+        模拟外部中转边界，状态夹具含另一个平台的同号设备。
+        """
+        calls.append((method, path, payload))
+        if method == "GET":
+            return {"devices": [{"installation": installation, "transport": "apns"},
+                                {"installation": installation, "transport": "harmony"}]}
+        if path == "devices/harmony/test":
+            return {"total": 1, "accepted": int(accepted), "failed": [] if accepted else ["provider-error"]}
+        return {"transport": "harmony", "removed": True}
+
+    class Chain:
+        """
+        通过真实 AppPush 模块消费专用端点传来的账号和安装。
+        """
+
+        def manage_channel(self, **params):
+            """
+            保留已经由端点认证的参数。
+            """
+            return module.channel_manage(**params)
+
+    monkeypatch.setattr(module, "get_configs", lambda: {"private": conf})
+    monkeypatch.setattr(module, "_request", relay)
+    monkeypatch.setattr(notification, "NotificationChain", Chain)
+    app = FastAPI()
+    app.include_router(notification.router, prefix="/notification")
+    app.dependency_overrides[get_current_active_user] = lambda: SimpleNamespace(notification_identity=owner)
+    body = {"installation": installation, "origin": "https://mp.test/base"}
+    token = "CaseSensitive+PushKitToken="
+    path = "/notification/app/harmony"
+    with TestClient(app) as client:
+        assert client.post(path, json={**body, "action": "status", "owner": "b" * 32}).status_code == 422
+        assert client.post(path, json={**body, "action": "status"}).json()["data"] == {"registered": True}
+        assert client.post(path, json={**body, "action": "register"}).json()["success"] is False
+        registered = client.post(path, json={**body, "action": "register", "token": token, "topic": "com.moviepilot.client"})
+        assert registered.json()["success"] is True
+        assert calls[-1] == ("POST", "devices/harmony", {**body, "token": token, "owner": owner,
+                                                        "topic": "com.moviepilot.client"})
+        assert client.post(path, json={**body, "action": "test"}).json()["success"] is True
+        assert calls[-1] == ("POST", "devices/harmony/test", {"owner": owner, "installation": installation})
+        accepted = False
+        assert client.post(path, json={**body, "action": "test"}).json()["success"] is False
+        assert client.post(path, json={**body, "action": "unregister"}).json()["success"] is True
+        assert calls[-1] == ("DELETE", "devices", {"owner": owner, "installation": installation})
 
 
 def test_server_request_keeps_key_in_header_and_rejects_redirects(monkeypatch):

@@ -12,12 +12,11 @@ from pydantic import BeforeValidator
 from app.adapters.web.security.access import verify_apitoken, verify_token
 from app.api.context import get_classification_runtime
 from app.api.dependencies.auth import (
-    get_current_active_manage_user,
     get_current_active_user,
     get_current_active_user_async,
+    require_web_operation,
 )
-from app.api.dependencies.history import get_mediaserver_query_service
-from app.api.dependencies.subscription import get_subscription_query_service
+from app.api.dependencies.history import get_media_status_service
 from app.api.principal import ApiPrincipal
 from app.api.response import (
     CompatibleCountParam,
@@ -26,7 +25,6 @@ from app.api.response import (
 )
 from app.application.classification.runtime import ClassificationRuntime
 from app.application.configuration import get_api_runtime_config_snapshot
-from app.application.mediaserver import MediaServerQueryService
 from app.application.module import get_module_manager
 from app.application.server.lookup import (
     MediaMappingLookupBusy,
@@ -35,8 +33,7 @@ from app.application.server.lookup import (
     get_media_mapping_lookup,
 )
 from app.application.server.mapping import get_media_mapping_port
-from app.application.subscription.contract import SubscriptionIdentity
-from app.application.subscription.query import SubscriptionQueryService
+from app.application.subscription.cards import MediaStatusService
 from app.chain.media import MediaChain
 from app.chain.scraping import ScrapingChain
 from app.chain.tmdb import TmdbChain
@@ -45,6 +42,7 @@ from app.domain.media import is_music_media_source, normalize_music_type, parse_
 from app.domain.meta.metabase import MetaBase
 from app.domain.meta.metamusic import MetaMusic
 from app.domain.metainfo import MetaInfo, MetaInfoPath
+from app.runtime.features import media_enabled, music_enabled
 from app.schemas.category import CategoryConfig as _SchemaCategoryConfig
 from app.schemas.category import MediaCategoryMap as _SchemaMediaCategoryMap
 from app.schemas.context import Context as _SchemaContext
@@ -122,84 +120,23 @@ async def match_media_mapping(
 @router.post("/status", summary="批量查询本地入库与订阅状态", response_model=list[MediaStatusResult])
 async def media_status(
     items: Annotated[list[MediaStatusQuery], Body(min_length=1, max_length=50, description="按展示顺序提交的媒体，最多 50 项")],
-    library: MediaServerQueryService = Depends(get_mediaserver_query_service),
-    subscriptions: SubscriptionQueryService = Depends(get_subscription_query_service),
+    service: MediaStatusService = Depends(get_media_status_service),
     current_user: ApiPrincipal = Depends(get_current_active_user_async),
 ) -> list[MediaStatusResult]:
     """
-    在单次请求内查询卡片状态，顺序复用请求级数据库会话，不访问外部媒体服务器。
+    批量读取本地媒体库、当前用户可见订阅和本机已有关系，不请求外部服务。
 
     :param items: 当前可见卡片的身份与匹配元数据，最多 50 项
-    :param library: 本地媒体库查询服务
-    :param subscriptions: 订阅查询服务
-    :param current_user: 当前用户，普通用户只能看到自己的订阅
-    :return: 与输入同序的入库标识、所属服务器、订阅状态及各季模式，不返回完整订阅
+    :param service: 共享当前请求会话的本地批量查询服务
+    :param current_user: 已认证主体，仅管理员可查看全部用户的状态
+    :return: 与输入同序的入库标识、所属服务器、订阅状态及各季模式
     """
-    return [await _query_media_status(item, library, subscriptions, current_user) for item in items]
-
-
-async def _query_media_status(
-    item: MediaStatusQuery,
-    library: MediaServerQueryService,
-    subscriptions: SubscriptionQueryService,
-    current_user: ApiPrincipal,
-) -> MediaStatusResult:
-    """
-    保持既有标题、年份、季号回退与 owner 限制，并投影单张卡片需要的轻量字段。
-
-    :param item: 单个媒体的稳定身份与回退元数据
-    :param library: 只访问本地数据库的媒体库查询服务
-    :param subscriptions: 订阅查询服务
-    :param current_user: 决定订阅 owner 范围的当前主体
-    :return: 单个媒体的轻量状态；条目标识和服务器名来自同一缓存记录
-    """
-    metadata = MetaInfo(item.title) if item.title else None
-    title = metadata.name if metadata else None
-    season = item.season if item.season is not None else metadata.begin_season if metadata else None
-    media_item = None
-    if item.mtype != MediaType.MUSIC:
-        media_item = await library.find_item(
-            title=title, year=item.year, mtype=item.mtype.value if item.mtype else None,
-            media_source=item.media_source, media_id=item.media_id, season=season,
-        )
-    candidates = []
-    if item.media_source and item.media_id:
-        candidates = await subscriptions.list_by_media_identity(item.media_source, item.media_id, item.music_type)
-    accessible = [
-        record for record in candidates
-        if current_user.is_superuser or (bool(record.username) and record.username == current_user.name)
-    ]
-    if item.mtype is not None:
-        accessible = [record for record in accessible if record.type == item.mtype.value]
-    matched = [record for record in accessible if season is None or record.season == season]
-    if (not matched and item.media_source and item.media_id
-            and item.mtype is not None and item.mtype in (MediaType.MOVIE, MediaType.TV)):
-        projected = await subscriptions.list_by_projected_identity(
-            SubscriptionIdentity(
-                media_source=item.media_source, media_id=item.media_id, type=item.mtype.value,
-                season=season,
-            ),
-            username=None if current_user.is_superuser else current_user.name,
-        )
-        accessible.extend(projected)
-        matched = [record for record in accessible if season is None or record.season == season]
-    if not matched and title and item.mtype in (MediaType.MOVIE, MediaType.TV):
-        fallback = await subscriptions.list_by_video_metadata(
-            title=title, year=item.year, media_type=item.mtype, season=season,
-        )
-        matched = [
-            record for record in fallback
-            if current_user.is_superuser or (bool(record.username) and record.username == current_user.name)
-        ]
-    return MediaStatusResult(
-        item_id=media_item.item_id if media_item else None,
-        server=media_item.server if media_item else None,
-        subscribed=bool(matched),
-        seasons={
-            record.season: "normal" if not record.best_version else "best_version_full" if record.best_version_full else "best_version"
-            for record in accessible
-            if record.type == MediaType.TV.value and record.season is not None
-        },
+    port = get_media_mapping_port()
+    return await service.query(
+        items,
+        username=None if current_user.is_superuser else current_user.name,
+        owner_identity=None if current_user.is_superuser else getattr(current_user, "notification_identity", None),
+        cached_mappings=port.cached_mappings if port is not None else None,
     )
 
 
@@ -280,6 +217,9 @@ def _registered_media_sources() -> list[_SchemaMediaSourceInfo]:
             continue
         result.append(source)
         seen.add(source.media_source)
+    if not music_enabled():
+        result = [source.model_copy(update={"media_types": kinds}) for source in result
+                  if (kinds := [kind for kind in source.media_types if media_enabled(kind)])]
     return result
 
 
@@ -711,7 +651,7 @@ def scrape(
         Optional[str],
         Query(description="TMDB 剧集组编号，用于按指定季集顺序识别电视剧"),
     ] = None,
-    _: object = Depends(get_current_active_manage_user),
+    _: object = Depends(require_web_operation("media.scrape")),
 ) -> Any:
     """
     按请求级媒体身份、剧集组和音乐实体设置刮削单项媒体；会覆盖目标目录的图片和 NFO，与文件管理一样要求管理权限。
@@ -900,7 +840,12 @@ async def detail(
     """
     根据媒体来源和原生 ID 查询影视或音乐信息
     """
-    mtype = MediaType.from_agent(type_name) or MediaType(type_name)
+    mtype = MediaType.from_agent(type_name)
+    if not mtype:
+        try:
+            mtype = MediaType(type_name)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail="不支持的媒体类型") from error
     normalized_source, normalized_media_id = resolve_media_identity(
         media_source=media_source,
         media_id=media_id,

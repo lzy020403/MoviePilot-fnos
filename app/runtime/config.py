@@ -3,6 +3,7 @@
 """
 
 import copy
+import functools
 import json
 import os
 import platform
@@ -64,6 +65,71 @@ SettingConverter = Callable[[Any, Any], Tuple[Any, bool]]
 SettingMigration = Callable[[Dict[str, Any]], Dict[str, Tuple[Any, Any]]]
 SettingValidator = Callable[[Any], Optional[str]]
 SettingSerializer = Callable[[Any], str]
+
+_BIG_MEMORY_MODE_MIN_BYTES = 4 * 1024**3
+_CGROUP_MEMORY_LIMIT_PATHS = (
+    Path("/sys/fs/cgroup/memory.max"),
+    Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+)
+
+
+@functools.cache
+def _cgroup_memory_limit_bytes() -> Optional[int]:
+    """
+    读取当前进程可用的 cgroup 或虚拟机物理内存上限。
+
+    Docker Desktop、Colima 等运行时可能只限制虚拟机内存，不为容器写入
+    ``memory.max``。此时回退到当前环境可见的物理内存，避免大内存配置在小型
+    虚拟机中失去保护。
+
+    :return: 内存上限，无法读取时返回 None
+    """
+    for path in _CGROUP_MEMORY_LIMIT_PATHS:
+        try:
+            raw_value = path.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError):
+            continue
+        if not raw_value or raw_value == "max":
+            continue
+        try:
+            limit = int(raw_value)
+        except ValueError:
+            continue
+        if 0 < limit < 1 << 60:
+            return limit
+    sysconf = getattr(os, "sysconf", None)
+    if sysconf is None:
+        return None
+    try:
+        page_size = int(sysconf("SC_PAGE_SIZE"))
+        page_count = int(sysconf("SC_PHYS_PAGES"))
+    except (OSError, ValueError, TypeError):
+        return None
+    physical_memory = page_size * page_count
+    return physical_memory if 0 < physical_memory < 1 << 60 else None
+
+
+@functools.cache
+def _allow_big_memory_mode(configured: bool) -> bool:
+    """
+    判断大内存模式是否适合当前进程的资源上限。
+
+    受限容器仍保留大内存模式配置项和业务开关，但使用标准缓存与线程池额度，
+    避免显式配置沿用到小于 4 GiB 的容器后把内存预算耗尽。
+
+    :param configured: 部署是否显式开启大内存模式
+    :return: 是否采用大内存资源配置
+    """
+    if not configured:
+        return False
+    limit = _cgroup_memory_limit_bytes()
+    if limit is not None and limit < _BIG_MEMORY_MODE_MIN_BYTES:
+        logger.warning(
+            "检测到 cgroup 内存上限为 %.2f GiB，自动使用标准内存配置以避免大内存模式耗尽容器预算",
+            limit / 1024**3,
+        )
+        return False
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,6 +347,14 @@ class ConfigModel(BaseModel):
         Optional[str],
         SettingPolicy(converter=_normalize_api_token, sensitive=True),
     ] = Field(default=None, description='API密钥，需要更换')
+    API_TOKEN_LABEL: str = Field(
+        default="",
+        description='全局 API_TOKEN 的可选命名标签，用于 MCP 调用方归因与审计日志',
+    )
+    MCP_API_TOKEN_WRITE_ENABLE: bool = Field(
+        default=True,
+        description='是否允许全局 API_TOKEN 通过 MCP 入口执行写操作和敏感读取；关闭后全局令牌在 MCP 侧仅允许安全只读',
+    )
     AUTH_SITE: str = Field(default="", description='用户认证站点')
 
     # 数据库配置
@@ -348,6 +422,8 @@ class ConfigModel(BaseModel):
     DATA_CLEANUP_SITE_USERDATA_DAYS: int = Field(default=180, description='站点用户数据表保留天数，0为不清理')
     DATA_CLEANUP_TRANSFER_HISTORY_DAYS: int = Field(default=365 * 3, description='整理历史表保留天数，0为不清理')
     DATA_CLEANUP_DOWNLOAD_FAILURE_DAYS: int = Field(default=7, description='下载失败冷却记录保留天数，0为不清理')
+    DATA_CLEANUP_SUBSCRIBE_ACTIVITY_EMPTY_DAYS: int = Field(default=14, description='空跑订阅轮次保留天数，0为不清理')
+    DATA_CLEANUP_SUBSCRIBE_ACTIVITY_DAYS: int = Field(default=90, description='其他终态订阅轮次保留天数，0为不清理')
     DATA_CLEANUP_SUBSCRIBE_HISTORY_DAYS: int = Field(default=365 * 3, description='订阅完成历史保留天数，0为不清理')
     DATA_CLEANUP_AGENT_CHAT_DAYS: int = Field(default=180, description='Agent 会话历史保留天数，0为不清理')
     DATA_CLEANUP_AGENT_TASK_RUN_DAYS: int = Field(default=180, description='Agent 定时任务运行历史保留天数，0为不清理')
@@ -418,7 +494,7 @@ class ConfigModel(BaseModel):
     TMDB_IMAGE_DOMAIN: str = Field(default="image.tmdb.org", description='TMDB图片地址')
     TMDB_API_DOMAIN: str = Field(default="api.themoviedb.org", description='TMDB API地址')
     TMDB_LOCALE: str = Field(default="zh", description='TMDB元数据语言')
-    EMPTY_RESULT_CACHE_TTL: int = Field(default=30 * 60, description='TMDB空结果缓存独立过期时间（秒），故障期间产生的空响应快速过期，故障自愈后可自然恢复')
+    EMPTY_RESULT_CACHE_TTL: int = Field(default=2 * 60 * 60, description='TMDB空结果缓存独立过期时间（秒），需长于 RSS 订阅刷新间隔以免每轮刷新都重新确认同一批未命中，同时让故障期间产生的空响应在数小时内自然恢复')
     TMDB_SCRAP_ORIGINAL_IMAGE: bool = Field(default=False, description='刮削使用TMDB原始语种图片')
     TMDB_API_KEY: str = Field(default="db55323b8d3e4154498498a75642b381", description='TMDB 接口访问密钥')
 
@@ -428,6 +504,11 @@ class ConfigModel(BaseModel):
     BANGUMI_IMAGE_DOMAIN: str = Field(default="", description='Bangumi图片代理地址，非空时把响应里的官方图片域名替换为该地址，留空则由后端代理端点直接拉取原始图片')
 
     # 音乐配置
+    MUSIC_ENABLE: bool = Field(default=True, description='启用音乐功能；关闭后隐藏音乐入口及设置并停止音乐业务，纯音乐站点访问由 MUSIC_SITE_ACCESS_ENABLE 控制，保留已有配置与数据')
+    MUSIC_SITE_ACCESS_ENABLE: bool = Field(
+        default=False,
+        description='音乐功能关闭后是否保留纯音乐站点访问，用于签到、账号状态刷新等站点维护；默认关闭，不启用音乐搜索、订阅、下载或整理',
+    )
     MUSIC_COVER_PROXY: str = Field(
         default="",
         description='音乐封面代理地址（用于解决 coverartarchive.org 无法访问导致的封面不显示问题，留空则使用官方地址）',
@@ -439,6 +520,11 @@ class ConfigModel(BaseModel):
     )
     ACOUSTID_API_KEY: str = Field(default="b1auxfOzAg", description='AcoustID 应用 API Key，用于查询本地音频的 Chromaprint 指纹')
     MUSIC_METADATA_TO_SIMPLIFIED: bool = Field(default=True, description='是否将识别到的音乐标题、艺术家、专辑等标准元数据转换为简体中文')
+    MUSIC_ARTIST_CANONICAL_NAME: bool = Field(default=False, description='是否在音乐整理前按 MusicBrainz 规范艺名统一艺术家和专辑艺术家')
+    MUSIC_ARTIST_NAME_FALLBACK: Literal["none", "zh_then_latin", "latin_then_zh"] = Field(
+        default="zh_then_latin",
+        description='MusicBrainz 规范名为非汉字、非拉丁文字时的别名显示策略：zh_then_latin先中文、latin_then_zh先拉丁、none保留规范名',
+    )
     MUSIC_LYRICS_TO_SIMPLIFIED: bool = Field(
         default=False,
         description='是否将写入 LRC/TXT 的歌词正文转为简体中文；保留时间轴、LRC 标签和来源 Lyricsfile',
@@ -475,6 +561,7 @@ class ConfigModel(BaseModel):
     # Fanart配置
     FANART_ENABLE: bool = Field(default=True, description='Fanart开关')
     FANART_LANG: str = Field(default="zh,en", description='Fanart语言')
+    FANART_IMAGE_DOMAIN: str = Field(default="", description='Fanart图片代理地址，非空时替换响应中 assets.fanart.tv 图片地址的域名，留空使用官方地址')
     FANART_API_KEY: str = Field(default="d2d31f9ecabea050fc7d68aa3146015f", description='Fanart 接口访问密钥')
 
     # 云盘配置
@@ -609,11 +696,14 @@ class ConfigModel(BaseModel):
     SEARCH_MULTIPLE_NAME: bool = Field(default=False, description='搜索多个名称')
     MAX_SEARCH_NAME_LIMIT: int = Field(default=3, description='最大搜索名称数量')
     SEARCH_RESOURCE_PAGES: int = Field(default=1, description='搜索资源获取页数')
+    APP_RESOURCE_SEARCH_ENABLE: bool = Field(
+        default=True,
+        description='APP 是否开启资源搜索及站点相关功能；关闭后客户端隐藏站点、资源搜索、搜索设置与更多页下载入口',
+    )
 
     # 下载配置
     TORRENT_TAG: str = Field(default="MOVIEPILOT", description='种子标签')
     DOWNLOAD_SUBTITLE: bool = Field(default=True, description='下载站点字幕')
-    AUTO_DOWNLOAD_USER: Optional[str] = Field(default=None, description='交互搜索自动下载用户ID，使用,分割')
     DOWNLOAD_TMPEXT: list[str] = Field(default_factory=lambda: [".!qb", ".part"], description='下载器临时文件后缀')
 
     # 目录监控配置
@@ -709,8 +799,11 @@ class ConfigModel(BaseModel):
     )
 
     # 个性化
-    WALLPAPER: str = Field(default="", description='登录页面壁纸来源：空字符串表示无壁纸，另支持 tmdb/bing/mediaserver/customize/static')
-    WALLPAPER_ROTATION_INTERVAL: int = Field(default=15, description='壁纸轮换间隔（秒），0 表示不轮换')
+    WALLPAPER: str = Field(
+        default="tmdb",
+        description='壁纸来源：默认 tmdb（用于登录页与深色玻璃主界面），空字符串表示无壁纸，另支持 bing/mediaserver/customize/static',
+    )
+    WALLPAPER_ROTATION_INTERVAL: int = Field(default=60, description='壁纸轮换间隔（秒），默认 60，0 表示不轮换')
     WALLPAPER_IMAGE_URL: Optional[str] = Field(default=None, description='静态壁纸地址，可使用前端可访问的本地路径或 URL')
     CUSTOMIZE_WALLPAPER_API_URL: Optional[str] = Field(default=None, description='自定义壁纸api地址')
 
@@ -820,7 +913,19 @@ class ConfigModel(BaseModel):
             "https://github.com/Board-King/MoviePilot-ViewingAssistant-Market,"
             "https://github.com/Smart-zsw/MoviePilot-Plugins,"
             "https://github.com/workroom2008/MoviePilot-Plugins,"
-            "https://github.com/bonnyandsky/MoviePilot-Plugins"
+            "https://github.com/bonnyandsky/MoviePilot-Plugins,"
+            "https://github.com/chenlu964/MoviePilot-Plugins,"
+            "https://github.com/w-kun/MoviePilot-Plugins,"
+            "https://github.com/wangtao6616-gif/MoviePilot-Plugins-XIGUA,"
+            "https://github.com/BigRiceFrog/mp_plugins,"
+            "https://github.com/htian89/MoviePilot-Plugins,"
+            "https://github.com/reaweflow/MoviePilot-Plugins,"
+            "https://github.com/Zuomeng00/VarietyPilot,"
+            "https://github.com/warzook/MoviePilot-Plugins,"
+            "https://github.com/EkkoG/MoviePilot-Plugins,"
+            "https://github.com/wylyeak/MoviePilot-MediaLibraryCleanup,"
+            "https://github.com/Vivitoto/MoviePilot-Plugins,"
+            "https://github.com/chendouzi111/moviepilot-agenttrust-relay"
         ),
         description='插件市场仓库地址，多个地址使用,分隔，地址以/结尾',
     )
@@ -873,7 +978,7 @@ class ConfigModel(BaseModel):
     FEISHU_ENCRYPT_KEY: Optional[str] = Field(default=None, description='飞书事件加密 Key')
 
     # 性能配置
-    BIG_MEMORY_MODE: bool = Field(default=False, description='大内存模式')
+    BIG_MEMORY_MODE: bool = Field(default=False, description='大内存模式（受限容器内自动使用标准内存配置）')
     RUST_ACCEL: Annotated[bool, SettingPolicy(validate=_validate_rust_accel)] = Field(
         default=True,
         description='Rust 加速总开关，free-threaded 运行时固定启用',
@@ -915,6 +1020,22 @@ class ConfigModel(BaseModel):
     SECURITY_IMAGE_SUFFIXES: list[str] = Field(
             default=[".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".avif"], description='允许的图片文件后缀格式')
     PASSKEY_REQUIRE_UV: bool = Field(default=True, description='PassKey 是否强制用户验证（生物识别等）')
+    PASSKEY_NATIVE_IOS_ORIGIN: str = Field(
+        default='https://movie-pilot.org',
+        description='原生 Passkey iOS 客户端允许的 WebAuthn Origin；逗号分隔用于签名身份轮换',
+    )
+    PASSKEY_NATIVE_ANDROID_ORIGIN: str = Field(
+        default='android:apk-key-hash:EMhXiAVptikj1He-2TWXkQOJ0ODMwVzfYSDteTSTSgw',
+        description='原生 Passkey Android 客户端允许的 android:apk-key-hash Origin；逗号分隔用于签名身份轮换',
+    )
+    PASSKEY_NATIVE_HARMONY_ORIGIN: str = Field(
+        default='https://movie-pilot.org',
+        description='原生 Passkey HarmonyOS 客户端允许的 WebAuthn Origin；逗号分隔用于签名身份轮换',
+    )
+    PASSKEY_NATIVE_INSTANCE_URLS: str = Field(
+        default='',
+        description='原生 Passkey 允许的实例入口，逗号分隔；APP_DOMAIN 自动加入，额外填写内网地址或反代子路径',
+    )
     API_DOCS_ENABLE: bool = Field(
         default=False,
         description='是否开放 API 文档；开放 /docs、/redoc 与 /api/v1/openapi.json，文档首次生成后常驻约 20–30MB 内存，修改后立即生效',
@@ -960,6 +1081,10 @@ class ConfigModel(BaseModel):
     SCHEDULER_JOB_TIMEOUT: int = Field(default=3600, ge=0, description='协程调度任务默认执行超时秒数，0为不限制；不强行终止同步线程')
     AI_AGENT_GLOBAL: bool = Field(default=False, description='合局AI智能体')
     AI_AGENT_HIDE_ENTRY: bool = Field(default=False, description='是否隐藏前端全局智能体入口')
+    APP_AGENT_ENABLE: bool = Field(
+        default=True,
+        description='APP 是否开启智能助手入口及相关设置；关闭后三端客户端隐藏智能助手入口与设置项',
+    )
     AI_AGENT_PET: str = Field(default="", description='默认助手形象，格式为 插件ID:形象key，留空使用内置机器人；用户个人选择优先')
     AI_AGENT_OUTPUT_LANGUAGE: str = Field(default="zh-CN", description='内置智能助手输出语言，默认使用简体中文')
     LLM_PROVIDER: str = Field(default="deepseek", description='LLM提供商（支持内置主流厂商及通用 OpenAI / Anthropic 兼容入口）')
@@ -1533,7 +1658,7 @@ class Settings(BaseSettings, ConfigModel, LogConfigModel):
         """
         根据内存模式返回系统配置。
         """
-        if self.BIG_MEMORY_MODE:
+        if _allow_big_memory_mode(self.BIG_MEMORY_MODE):
             return SystemConfModel(
                 torrents=200,
                 refresh=100,
@@ -1619,6 +1744,13 @@ class Settings(BaseSettings, ConfigModel, LogConfigModel):
             return f"{self.DB_POSTGRESQL_HOST}:{self.DB_POSTGRESQL_PORT}"
         return self.DB_POSTGRESQL_HOST
 
+    @property
+    def DB_SQLITE_PATH(self) -> Path:
+        """
+        返回运行时和离线维护共用的主 SQLite 数据库文件路径。
+        """
+        return self.CONFIG_PATH / "user.db"
+
     def DB_SQLITE_URL(self, driver: Optional[str] = None) -> str:
         """
         SQLite 连接串。与 DB_POSTGRESQL_URL 对称，避免各调用点各自拼接后悄悄漂移
@@ -1627,7 +1759,7 @@ class Settings(BaseSettings, ConfigModel, LogConfigModel):
         :param driver: 驱动名，如 aiosqlite；留空为同步驱动
         """
         scheme = "sqlite" if not driver else f"sqlite+{driver}"
-        return f"{scheme}:///{self.CONFIG_PATH}/user.db"
+        return f"{scheme}:///{self.DB_SQLITE_PATH}"
 
     def DB_POSTGRESQL_URL(self, driver: Optional[str] = None) -> str:
         """

@@ -135,6 +135,34 @@ async def test_user_repository_paginates_and_counts_in_database(tmp_path) -> Non
 
 
 @pytest.mark.asyncio
+async def test_agent_permission_roundtrip_and_legacy_user_update(tmp_path) -> None:
+    """
+    新版用户 API 可授予及撤销助手权限，旧版保存其他权限时保留当前助手授权。
+    """
+    from app.schemas.user import User as UserResponse
+    from app.schemas.user import UserUpdate
+
+    async with _user_write_context(tmp_path / "agent-permission.db") as (session, _):
+        user = User(name="agent-user", permissions={"search": True, "agent": True})
+        session.add(user)
+        await session.commit()
+        repository = SqlAlchemyUserRepository(session)
+        for permissions, expected in (
+            ({"search": False}, True),
+            ({"search": True, "agent": False}, False),
+            ({"search": False}, False),
+            ({"search": True, "agent": True}, True),
+        ):
+            payload = UserUpdate(id=user.id, name=user.name, permissions=permissions)
+            updated = await repository.async_update(user.id, payload.model_dump(exclude_unset=True))
+            await session.commit()
+            assert updated.user.permissions["agent"] is expected
+            assert updated.user.permissions["search"] is permissions["search"]
+            response = UserResponse.model_validate(updated.user)
+            assert response.model_dump()["permissions"]["agent"] is expected
+
+
+@pytest.mark.asyncio
 async def test_user_snapshots_are_detached_and_deeply_frozen(user_repository) -> None:
     """
     会话关闭后公开与认证快照仍可读，嵌套 JSON 不可被调用方修改。
@@ -570,26 +598,32 @@ async def test_notification_targets_use_immutable_identity_and_ignore_user_setti
     通知目标只取 ORM 身份；改名保留、删除重建更新、停用用户不能注入他人目标。
     """
     repository, sync_factory = user_repository
-    user_id = _insert_user(sync_factory, settings={"apppush": "injected-owner"})
+    user_id = _insert_user(sync_factory, settings={"apppush": "injected-owner", "webpush": "injected-owner"})
     first = repository.get_notification_settings("alice")["apppush"]
     assert first != "injected-owner" and len(first) == 32
     assert (await repository.async_get_notification_settings("alice"))["apppush"] == first
+    assert repository.get_notification_settings("alice")["webpush"] == first
+    assert (await repository.async_get_notification_settings("alice"))["webpush"] == first
     with sync_factory() as session:
         model = session.get(User, user_id)
         model.name = "renamed"
         session.commit()
     assert repository.get_notification_settings("renamed")["apppush"] == first
+    assert repository.get_notification_settings("renamed")["webpush"] == first
     with sync_factory() as session:
         model = session.get(User, user_id)
         model.is_active = False
         session.commit()
     assert "apppush" not in repository.get_notification_settings("renamed")
     assert "apppush" not in await repository.async_get_notification_settings("renamed")
+    assert "webpush" not in repository.get_notification_settings("renamed")
+    assert "webpush" not in await repository.async_get_notification_settings("renamed")
     with sync_factory() as session:
         session.delete(session.get(User, user_id))
         session.commit()
     _insert_user(sync_factory, id=user_id, name="renamed")
     assert repository.get_notification_settings("renamed")["apppush"] != first
+    assert repository.get_notification_settings("renamed")["webpush"] != first
 
 
 @pytest.mark.asyncio
@@ -598,24 +632,56 @@ async def test_notification_broadcast_targets_only_include_active_immutable_iden
     所有用户目标由数据库身份生成，过滤停用和空身份账号，不接受个人设置注入。
     """
     repository, sync_factory = user_repository
-    first_id = _insert_user(sync_factory, settings={"apppush": "injected-owner"})
+    first_id = _insert_user(sync_factory, settings={"apppush": "injected-owner", "webpush": "injected-owner"})
     second_id = _insert_user(sync_factory, name="bob", is_superuser=False)
     _insert_user(sync_factory, name="disabled", is_active=False)
     _insert_user(sync_factory, name="empty", notification_identity="")
     with sync_factory() as session:
         expected = tuple(session.get(User, user_id).notification_identity for user_id in (first_id, second_id))
-    assert repository.get_notification_broadcast_targets() == {"apppush": expected}
-    assert await repository.async_get_notification_broadcast_targets() == {"apppush": expected}
+    assert repository.get_notification_broadcast_targets() == {"apppush": expected, "webpush": expected}
+    assert await repository.async_get_notification_broadcast_targets() == {"apppush": expected, "webpush": expected}
     assert "injected-owner" not in expected
 
     with sync_factory() as session:
         session.get(User, first_id).name = "renamed"
         session.get(User, second_id).is_active = False
         session.commit()
-    assert repository.get_notification_broadcast_targets() == {"apppush": expected[:1]}
-    assert await repository.async_get_notification_broadcast_targets() == {"apppush": expected[:1]}
+    assert repository.get_notification_broadcast_targets() == {"apppush": expected[:1], "webpush": expected[:1]}
+    assert await repository.async_get_notification_broadcast_targets() == {"apppush": expected[:1], "webpush": expected[:1]}
     with sync_factory() as session:
         session.get(User, first_id).is_active = False
         session.commit()
     assert repository.get_notification_broadcast_targets() == {}
     assert await repository.async_get_notification_broadcast_targets() == {}
+
+
+@pytest.mark.asyncio
+async def test_owner_notification_settings_follow_active_local_identity(user_repository) -> None:
+    """
+    订阅归属读取当前启用本地账号的用户名和通知目标，改名时沿用稳定身份。
+    """
+    repository, sync_factory = user_repository
+    user_id = _insert_user(sync_factory, name="alice", settings={"apppush": "injected-owner"})
+    _insert_user(sync_factory, name="relay", account_type="channel", notification_identity="relay-identity")
+    with sync_factory() as session:
+        identity = session.get(User, user_id).notification_identity
+
+    owner = repository.get_owner_notification_settings(identity)
+    assert owner is not None and owner.username == "alice"
+    assert owner.targets == {"apppush": identity, "webpush": identity}
+    assert await repository.async_get_owner_notification_settings(identity) == owner
+    assert repository.get_owner_notification_settings("missing") is None
+    assert await repository.async_get_owner_notification_settings("relay-identity") is None
+
+    with sync_factory() as session:
+        session.get(User, user_id).name = "renamed"
+        session.commit()
+    renamed = await repository.async_get_owner_notification_settings(identity)
+    assert renamed is not None and renamed.username == "renamed" and renamed.targets == owner.targets
+
+    with sync_factory() as session:
+        session.get(User, user_id).is_active = False
+        session.commit()
+
+    assert repository.get_owner_notification_settings(identity) is None
+    assert await repository.async_get_owner_notification_settings(identity) is None

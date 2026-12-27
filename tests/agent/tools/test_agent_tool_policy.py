@@ -5,10 +5,11 @@
 import asyncio
 import json
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
 from pydantic import BaseModel, Field
 
 import app.agent.orchestrator as agent_module
@@ -134,6 +135,31 @@ class _AdminSafeReadTool(_EchoTool):
         """
         self._events.append("run")
         return query
+
+
+class _LibraryPluginTool(_EchoTool):
+    """
+    声明媒体库渠道能力的动态插件工具。
+    """
+
+    name: str = "plugin_library_tool"
+    required_channel_scopes: ClassVar[tuple[str, ...]] = ("library",)
+
+
+class _AdminLibraryPluginTool(_LibraryPluginTool):
+    """
+    同时要求管理员权限和媒体库渠道能力的插件工具。
+    """
+
+    require_admin: bool = Field(default=True, description="即使成员拥有全部渠道能力也要求管理员身份")
+
+
+class _LegacyPluginTool(_EchoTool):
+    """
+    未声明渠道能力的旧插件工具。
+    """
+
+    name: str = "plugin_legacy_tool"
 
 
 def _tool_class_name(tool_class: type[MoviePilotTool]) -> str:
@@ -540,6 +566,167 @@ def test_policy_context_maps_trusted_host_origins() -> None:
     assert subagent_context.origin is ToolOrigin.SUBAGENT
     assert subagent_context.principal_type is PrincipalType.SUBAGENT
     assert subagent_context.auth_source is AuthSource.INTERNAL
+
+
+def test_plugin_tools_are_filtered_by_declared_channel_scopes() -> None:
+    """
+    已获授能力的插件工具可进入模型目录，旧插件和缺能力工具不可见。
+    """
+    scoped = _LibraryPluginTool(session_id="session-1", user_id="user-1")
+    legacy = _LegacyPluginTool(session_id="session-1", user_id="user-1")
+    object.__setattr__(scoped, "_agent_tool_source", "plugin:demo")
+    object.__setattr__(legacy, "_agent_tool_source", "plugin:demo")
+
+    filtered = agent_module.MoviePilotAgent._filter_tools_for_principal(
+        [scoped, legacy], is_admin=False, channel_scopes=("library",),
+    )
+    assert [tool.name for tool in filtered] == ["plugin_library_tool"]
+    assert agent_module.MoviePilotAgent._filter_tools_for_principal(
+        [scoped], is_admin=False, channel_scopes=(),
+    ) == []
+    assert agent_module.MoviePilotAgent._filter_tools_for_principal(
+        [legacy], is_admin=True, channel_scopes=(),
+    ) == [legacy]
+
+
+def test_plugin_middleware_requires_declared_scope_for_channel_member() -> None:
+    """
+    渠道普通成员缺少声明能力时拒绝，具备全部声明能力时放行。
+    """
+    tool = _LibraryPluginTool(session_id="session-1", user_id="user-1")
+    object.__setattr__(tool, "_agent_tool_source", "plugin:demo")
+    context = _interactive_context(is_admin=False)
+    context.agent_context.update({
+        "authorization_id": "member-1",
+        "channel_authorization_required": True,
+    })
+    middleware = AgentPolicyMiddleware(context=context)
+    member = SimpleNamespace(
+        is_superuser=False,
+        permissions={"library": False},
+    )
+
+    with (
+        patch(
+            "app.application.security.authorization.get_channel_authorization",
+            return_value=SimpleNamespace(principal=MagicMock()),
+        ),
+        patch(
+            "app.agent.middleware.policy.run_agent_blocking",
+            new=AsyncMock(return_value=member),
+        ),
+    ):
+        denied = asyncio.run(middleware._channel_authorization_error(tool, {}))
+        member.permissions["library"] = True
+        allowed = asyncio.run(middleware._channel_authorization_error(tool, {}))
+
+    assert "没有插件工具所需" in denied
+    assert allowed is None
+
+
+def test_legacy_plugin_middleware_remains_admin_only() -> None:
+    """
+    未声明能力的旧插件继续要求渠道管理员，避免默认扩大权限。
+    """
+    tool = _LegacyPluginTool(session_id="session-1", user_id="user-1")
+    object.__setattr__(tool, "_agent_tool_source", "plugin:demo")
+    context = _interactive_context(is_admin=False)
+    context.agent_context.update({
+        "authorization_id": "member-1",
+        "channel_authorization_required": True,
+    })
+    middleware = AgentPolicyMiddleware(context=context)
+    member = SimpleNamespace(is_superuser=False, permissions={"library": True})
+
+    with (
+        patch(
+            "app.application.security.authorization.get_channel_authorization",
+            return_value=SimpleNamespace(principal=MagicMock()),
+        ),
+        patch(
+            "app.agent.middleware.policy.run_agent_blocking",
+            new=AsyncMock(return_value=member),
+        ),
+    ):
+        result = asyncio.run(middleware._channel_authorization_error(tool, {}))
+
+    assert result == "此插件工具需要渠道管理员授权。"
+
+
+def test_unbound_plugin_scope_reports_application_and_stale_approval_separately() -> None:
+    """
+    无授权身份时引导申请，已登记 approved 但身份加载失败时提示重新核对。
+    """
+    tool = _LibraryPluginTool(session_id="session-1", user_id="user-1")
+    object.__setattr__(tool, "_agent_tool_source", "plugin:demo")
+    context = _interactive_context(is_admin=False)
+    context.agent_context.update({"channel_authorization_required": True})
+    middleware = AgentPolicyMiddleware(context=context)
+
+    apply_message = asyncio.run(middleware._channel_authorization_error(tool, {}))
+    context.agent_context["channel_authorization_status"] = "approved"
+    stale_message = asyncio.run(middleware._channel_authorization_error(tool, {}))
+
+    assert "申请使用" in apply_message
+    assert "身份未能加载" in stale_message
+
+
+@pytest.mark.parametrize("tool_class", [_LibraryPluginTool, _AdminLibraryPluginTool])
+def test_plugin_base_permission_gate_checks_channel_scopes(
+    tool_class: type[_LibraryPluginTool],
+) -> None:
+    """
+    工具基类的直接执行入口也必须复核插件声明能力，不能只依赖 middleware。
+    """
+    tool = tool_class(session_id="session-1", user_id="user-1")
+    object.__setattr__(tool, "_agent_tool_source", "plugin:demo")
+    tool.set_agent_context({"authorization_id": "member-1"})
+    member = SimpleNamespace(
+        is_superuser=False,
+        permissions={"library": True},
+    )
+
+    with (
+        patch(
+            "app.application.security.authorization.get_channel_authorization",
+            return_value=SimpleNamespace(principal=MagicMock()),
+        ),
+        patch.object(
+            MoviePilotTool,
+            "run_blocking",
+            new=AsyncMock(return_value=member),
+        ) as read_principal,
+    ):
+        initial = asyncio.run(tool._check_permission())
+        if tool_class is _AdminLibraryPluginTool:
+            assert "管理员" in initial
+            assert "管理员" in AgentPolicyMiddleware._authorized_channel_tool_error(
+                tool, is_admin=False, granted_scopes=("library",),
+            )
+        else:
+            assert initial is None
+        read_principal.assert_awaited_once()
+
+        member.permissions["library"] = False
+        denied = asyncio.run(tool._check_permission())
+        if tool_class is _LibraryPluginTool:
+            assert "渠道能力“library”" in denied
+        member.is_superuser = True
+        assert asyncio.run(tool._check_permission()) is None
+
+
+def test_direct_manager_keeps_plugin_tools_admin_only() -> None:
+    """
+    直连/MCP 工具管理器没有渠道成员上下文时不暴露插件工具。
+    """
+    tool = _LegacyPluginTool(session_id="session-1", user_id="user-1")
+    object.__setattr__(tool, "_agent_tool_source", "plugin:demo")
+    manager = MoviePilotToolsManager(is_admin=False)
+    manager.tools = [tool]
+
+    assert manager.list_tools() == []
+    result = json.loads(asyncio.run(manager.call_tool(tool.name, {})))
+    assert result["error"] == "此插件工具仅允许系统管理员调用。"
 
 
 def test_host_middleware_observes_plugin_before_overridden_arun() -> None:
@@ -1073,3 +1260,225 @@ def test_main_agent_preserves_memory_middleware_order() -> None:
     assert memory_middleware.user_memory_dir == str(
         agent_module.agent_runtime_manager.get_user_memory_dir("user-1")
     )
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": "true"}},
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": "1"}},
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": 1}},
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": "yes"}},
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": "on"}},
+        {"operation_id": "config.system.describe", "query": {"setting_key": "API_TOKEN", "show_secrets": "true"}},
+        {"operation_id": "config.system.get", "body": '{"setting_key": "API_TOKEN", "show_secrets": true}'},
+        {"operation_id": "config.system.get", "body": '{"setting_key": "API_TOKEN", "show_secrets": "1"}'},
+    ],
+)
+def test_system_settings_coerced_show_secrets_requires_sensitive_policy(arguments: dict[str, object]) -> None:
+    """
+    可被执行器或 FastAPI 转为 True 的 show_secrets 写法与 JSON 字符串 body 都必须命中敏感读取策略。
+    """
+    policy = DEFAULT_TOOL_POLICY_REGISTRY.resolve(
+        tool_name="moviepilot_api",
+        arguments=arguments,
+        requires_admin=True,
+    )
+
+    assert policy.migration_state is MigrationState.ENFORCED
+    assert policy.effect is ActionEffect.SENSITIVE_READ
+    assert policy.required_role is PrincipalRole.SYSTEM_ADMIN
+    assert policy.confirmation is ConfirmationMode.REQUIRED
+    assert policy.result_sensitivity is ResultSensitivity.SECRET
+    assert policy.background_allowed is False
+    assert policy.subagent_allowed is False
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": "false"}},
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": "0"}},
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": 0}},
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": "no"}},
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": "off"}},
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": "maybe"}},
+        {"operation_id": "config.system.get", "body": '{"setting_key": "API_TOKEN", "show_secrets": false}'},
+        {"operation_id": "config.system.get", "body": "{not-valid-json"},
+        {"operation_id": "config.system.get", "body": '["not-a-mapping"]'},
+    ],
+)
+def test_system_settings_falsy_coerced_show_secrets_stays_safe_read(arguments: dict[str, object]) -> None:
+    """
+    解析为 False、非法布尔文本或非对象字符串 body 均维持普通只读策略，不误触发敏感确认。
+    """
+    policy = DEFAULT_TOOL_POLICY_REGISTRY.resolve(
+        tool_name="moviepilot_api",
+        arguments=arguments,
+        requires_admin=True,
+    )
+
+    assert policy.migration_state is MigrationState.ENFORCED
+    assert policy.effect is ActionEffect.SAFE_READ
+    assert policy.confirmation is ConfirmationMode.NONE
+    assert policy.result_sensitivity is ResultSensitivity.PRIVATE
+
+
+@pytest.mark.parametrize(
+    "raw_args",
+    [
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": "true"}},
+        {"operation_id": "config.system.get", "query": {"setting_key": "API_TOKEN", "show_secrets": 1}},
+        {
+            "operation_id": "config.system.describe",
+            "path_params": {"setting_key": "API_TOKEN"},
+            "query": {"show_secrets": "1"},
+        },
+        {"operation_id": "config.system.get", "body": '{"setting_key": "API_TOKEN", "show_secrets": true}'},
+    ],
+)
+def test_sensitive_pause_blocks_coerced_and_json_string_body_secret_reads(raw_args: dict[str, object]) -> None:
+    """
+    中间件暂停检查必须按执行合同规范化参数，阻止布尔强转与字符串请求体绕过人工确认。
+    """
+    tool = MoviePilotApiTool(session_id="session-1", user_id="1")
+    confirmation_handler = AsyncMock(return_value="请回复确认")
+    context = ToolPolicyContext(
+        session_id="session-1",
+        user_id="1",
+        origin=ToolOrigin.AGENT_INTERACTIVE,
+        principal_type=PrincipalType.HUMAN,
+        auth_source=AuthSource.WEB_SESSION,
+        agent_context={"is_admin": True, "secret_confirmation_handler": confirmation_handler},
+    )
+    middleware = AgentPolicyMiddleware(context=context, tools=[tool])
+    state = {
+        "messages": [
+            AIMessage(
+                content="",
+                tool_calls=[{"id": "call-secret", "name": tool.name, "args": raw_args}],
+            )
+        ]
+    }
+
+    paused = asyncio.run(middleware.aafter_model(state, runtime=None))
+
+    assert paused is not None
+    assert paused["jump_to"] == "end"
+    confirmation_handler.assert_awaited_once()
+    called_tool, called_args = confirmation_handler.await_args.args
+    assert called_tool is tool
+    assert called_args["query"]["show_secrets"] is True
+    assert called_args["body"] is None
+
+
+def test_sensitive_pause_fails_closed_when_canonicalization_rejects_extra_field() -> None:
+    """
+    参数包含非法字段导致合同规范化失败时，敏感设置读取仍必须被暂停拦截。
+    """
+    tool = MoviePilotApiTool(session_id="session-1", user_id="1")
+    confirmation_handler = AsyncMock(return_value="敏感设置读取参数无效，未执行读取。")
+    context = ToolPolicyContext(
+        session_id="session-1",
+        user_id="1",
+        origin=ToolOrigin.AGENT_INTERACTIVE,
+        principal_type=PrincipalType.HUMAN,
+        auth_source=AuthSource.WEB_SESSION,
+        agent_context={"is_admin": True, "secret_confirmation_handler": confirmation_handler},
+    )
+    middleware = AgentPolicyMiddleware(context=context, tools=[tool])
+    state = {
+        "messages": [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "call-invalid-secret",
+                        "name": tool.name,
+                        "args": {
+                            "operation_id": "config.system.get",
+                            "query": {"setting_key": "API_TOKEN", "show_secrets": "true", "unknown_flag": 1},
+                        },
+                    }
+                ],
+            )
+        ]
+    }
+
+    paused = asyncio.run(middleware.aafter_model(state, runtime=None))
+
+    assert paused is not None
+    assert paused["jump_to"] == "end"
+    confirmation_handler.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "raw_args",
+    [
+        {"operation_id": "config.system.get", "query": {"setting_key": "COOKIECLOUD_KEY", "show_secrets": "true"}},
+        {"operation_id": "config.system.get", "body": '{"setting_key": "COOKIECLOUD_KEY", "show_secrets": true}'},
+    ],
+)
+def test_agent_middleware_redacts_receipt_logs_for_coerced_secret_read(raw_args: dict[str, object]) -> None:
+    """
+    使用字符串布尔或 JSON 字符串 body 读取敏感设置时，策略编排器同样必须遮蔽回执日志。
+    """
+    secret_marker = "coerced-secret-setting-marker"
+    executor = AsyncMock()
+    executor.execute.return_value = json.dumps(
+        {"success": True, "data": {"value": secret_marker}},
+        ensure_ascii=False,
+    )
+    tool = MoviePilotApiTool(session_id="session-1", user_id="1", executor=executor)
+    tool.set_agent_context({"is_admin": True})
+    middleware = AgentPolicyMiddleware(context=_interactive_context())
+    request = SimpleNamespace(
+        tool=tool,
+        tool_call={"id": "call-coerced-secret", "name": tool.name, "args": raw_args},
+    )
+    mock_logger = MagicMock()
+
+    async def _handler(_request):
+        result = await tool._arun(**raw_args)
+        return ToolMessage(content=result, tool_call_id="call-coerced-secret")
+
+    with patch("app.agent.policy.orchestrator.logger", mock_logger):
+        result = asyncio.run(middleware.awrap_tool_call(request, _handler))
+
+    assert secret_marker in result.content
+    logged = "\n".join(str(call) for call in (mock_logger.debug.call_args_list + mock_logger.info.call_args_list))
+    assert secret_marker not in logged
+    assert '"protected_result": "***"' in logged
+
+
+def test_register_secret_confirmation_normalizes_coerced_arguments() -> None:
+    """
+    登记敏感设置确认时应把字符串 body 与布尔强转规范化为冻结参数。
+    """
+    agent = agent_module.MoviePilotAgent(
+        session_id="session-1",
+        user_id="1",
+        channel=NotificationChannel.WebAgent.value,
+        source="web-agent",
+    )
+    tool = MoviePilotApiTool(session_id="session-1", user_id="1")
+    emitted: list[str] = []
+    agent.protected_output_callback = AsyncMock()
+
+    with (
+        patch.object(agent, "_is_system_admin_context", AsyncMock(return_value=True)),
+        patch.object(agent, "_emit_output", side_effect=emitted.append),
+    ):
+        message = asyncio.run(
+            agent._register_secret_confirmation(
+                tool,
+                {"operation_id": "config.system.get", "body": '{"setting_key": "API_TOKEN", "show_secrets": "true"}'},
+            )
+        )
+
+    assert "API_TOKEN" in message
+    assert agent._pending_secret_confirmation is not None
+    assert agent._pending_secret_confirmation.arguments["query"]["setting_key"] == "API_TOKEN"
+    assert agent._pending_secret_confirmation.arguments["query"]["show_secrets"] is True
+    assert agent._pending_secret_confirmation.arguments["body"] is None
+    assert emitted == [message]

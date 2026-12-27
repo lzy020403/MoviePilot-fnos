@@ -6,17 +6,23 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
 from app.adapters.network.http import RequestUtils
-from app.application.mediaserver import MediaServerIdentityHelper
+from app.application.mediaserver import (
+    MediaServerBrowseIndexUnavailable,
+    MediaServerBrowseName,
+    MediaServerIdentityHelper,
+)
 from app.application.playback import sanitize_client_header_value
-from app.modules._base.mediaserver import emby_bound_user_id, emby_latest_watch_state
+from app.modules._base.mediaserver import emby_bound_user_id, emby_latest_watch_state, iter_emby_items
 from app.runtime.log import logger
 from app.schemas.mediaserver import (
+    MediaServerBrowseIndexQuery,
     MediaServerBrowseItem,
     MediaServerBrowsePage,
     MediaServerChapter,
@@ -24,6 +30,7 @@ from app.schemas.mediaserver import (
     MediaServerItemDetail,
     MediaServerMediaSource,
     MediaServerMediaStream,
+    MediaServerPartItem,
     MediaServerPerson,
     MediaServerPlayItem,
     MediaServerRatingItem,
@@ -32,6 +39,7 @@ from app.schemas.mediaserver import (
 from app.schemas.types import MediaType
 
 _TICKS_PER_MS = 10_000
+# PartCount 随条目默认返回，不属于 Jellyfin 的 ItemFields 枚举，不能加入 Fields 参数。
 _BROWSE_FIELDS = (
     "Overview,ProductionYear,PremiereDate,CommunityRating,CriticRating,OfficialRating,"
     "RunTimeTicks,ChildCount,RecursiveItemCount,UserData,ImageTags,"
@@ -47,6 +55,7 @@ _SORT_BY_MAP = {
     "random": "Random",
 }
 _DEFAULT_SORT_OPTIONS = ["date_created", "premiere_date", "rating", "name", "random"]
+_BROWSE_NAME_BATCH = 200
 _SUBTITLE_EXT_MAP = {
     "subrip": "srt",
     "srt": "srt",
@@ -157,7 +166,7 @@ def emby_build_auth_headers(
 
 def emby_set_played(
     host: str, item_id: str, *, played: bool, user_token: str,
-    username: Optional[str] = None, server_type: str = "emby",
+    username: Optional[str] = None, remote_user_id: Optional[str] = None, server_type: str = "emby",
 ) -> bool:
     """
     用绑定令牌写入单条媒体的已播放状态，不使用配置用户或播放事件兜底。
@@ -167,6 +176,7 @@ def emby_set_played(
     :param played: True 使用 POST 标记，False 使用 DELETE 取消
     :param user_token: 当前 MoviePilot 用户绑定的远端令牌
     :param username: 绑定时认证的远端用户名，用于旧 Emby 身份查询兼容
+    :param remote_user_id: 可选已持久化的远端用户标识，优先免除 Users/Me 探测
     :param server_type: emby 或 jellyfin，决定已播放接口路径
     :return: 服务端明确确认写入时为 True，鉴权或协议失败时为 False
     """
@@ -175,7 +185,9 @@ def emby_set_played(
     request = RequestUtils(
         headers=emby_build_auth_headers(user_token, server_type=server_type), timeout=15,
     )
-    user_id = emby_bound_user_id(request, host, user_token, username=username)
+    user_id = emby_bound_user_id(
+        request, host, user_token, username=username, user_id=remote_user_id,
+    )
     if not user_id:
         return False
     prefix = "" if server_type == "jellyfin" else "emby/"
@@ -328,6 +340,32 @@ def _image_url(
     return f"{base}?{urlencode(query)}" if query else base
 
 
+def emby_chapter_image_url(
+    cfg: EmbyBrowseConfig,
+    item_id: Optional[str],
+    index: int,
+    max_width: Optional[int] = 320,
+) -> Optional[str]:
+    """
+    构造 Emby 系章节缩略图的上游地址。
+
+    :param cfg: Emby 系协议配置
+    :param item_id: 媒体服务器条目标识
+    :param index: 章节在媒体服务器中的图片索引
+    :param max_width: 可选最大宽度像素，控制移动端流量
+    :return: 完整图片地址，缺少标识时返回 None
+    """
+    if not cfg.host or not item_id:
+        return None
+    query: dict[str, Any] = {}
+    if max_width:
+        query["maxWidth"] = max_width
+    if cfg.image_api_key and cfg.api_key:
+        query["api_key"] = cfg.api_key
+    base = f"{cfg.host}Items/{quote(str(item_id), safe='')}/Images/Chapter/{int(index)}"
+    return f"{base}?{urlencode(query)}" if query else base
+
+
 def _resolve_images(cfg: EmbyBrowseConfig, raw: Mapping[str, Any]) -> tuple[Optional[str], Optional[str], Optional[str]]:
     """
     为任意维度条目（电影/剧集/季/集/音乐）解析最合适的 poster、backdrop 与 thumb。
@@ -423,10 +461,16 @@ def _build_browse_item(cfg: EmbyBrowseConfig, raw: Mapping[str, Any]) -> Optiona
     :return: 统一轻量卡片模型；缺少标识或名称时返回 None
     """
     item_id = str(raw.get("Id") or "").strip()
+    item_type = str(raw.get("Type") or "Movie")
     title = str(raw.get("Name") or "").strip()
+    if not title and item_type == "Season":
+        # 部分服务器（如绿联）的季条目 Name 为空，仅提供 IndexNumber，
+        # 用季号兜底生成标题，避免季列表被过滤为空导致详情页无法展开。
+        season_index = raw.get("IndexNumber")
+        if isinstance(season_index, int):
+            title = f"第 {season_index} 季"
     if not item_id or not title:
         return None
-    item_type = str(raw.get("Type") or "Movie")
     poster, backdrop, thumb = _resolve_images(cfg, raw)
     raw_user_data = raw.get("UserData")
     user_data: Mapping[str, Any] = raw_user_data if isinstance(raw_user_data, Mapping) else {}
@@ -618,8 +662,15 @@ def _parse_chapters(raw: Any, duration_ms: Optional[int]) -> list[MediaServerCha
     if not isinstance(raw, list):
         return []
     return MediaServerChapter.from_entries(
-        [(chapter.get("StartPositionTicks"), chapter.get("Name"))
-         for chapter in raw if isinstance(chapter, Mapping)],
+        [
+            (
+                chapter.get("StartPositionTicks"),
+                chapter.get("Name"),
+                index if chapter.get("ImageTag") else None,
+            )
+            for index, chapter in enumerate(raw)
+            if isinstance(chapter, Mapping)
+        ],
         units_per_ms=_TICKS_PER_MS,
         duration_ms=duration_ms,
     )
@@ -712,6 +763,76 @@ def _parse_people(cfg: EmbyBrowseConfig, raw: Mapping[str, Any]) -> list[MediaSe
     return people
 
 
+def _browse_query_params(
+    *,
+    library_id: Optional[str],
+    parent_id: Optional[str],
+    item_type: Optional[str],
+    genre: Optional[str],
+    year: Optional[int],
+    played_filter: Optional[str],
+    keyword: Optional[str],
+    sort_by: Optional[str],
+    sort_order: Optional[str],
+) -> dict[str, Optional[str]]:
+    """
+    为名称索引和海报生成相同的范围、筛选及排序参数。
+
+    :return: 上游用户条目接口的查询参数
+    """
+    default_types = "Movie,Series,MusicAlbum,BoxSet,Episode" if parent_id else "Movie,Series,MusicAlbum,BoxSet"
+    resolved_types = _ITEM_TYPE_MAP.get(str(item_type or "").strip().casefold()) or item_type or default_types
+    sort_key = (sort_by or "date_created").strip().casefold()
+    default_order = "asc" if sort_key == "name" else "desc"
+    filters = "IsPlayed" if played_filter == "played" else "IsUnplayed" if played_filter == "unplayed" else None
+    return {
+        "ParentId": parent_id or library_id,
+        "Recursive": "false" if parent_id else "true",
+        "IncludeItemTypes": resolved_types,
+        "Genres": genre,
+        "Years": str(year) if year else None,
+        "Filters": filters,
+        "SearchTerm": keyword.strip() if keyword else None,
+        "SortBy": _SORT_BY_MAP.get(sort_key, _SORT_BY_MAP["date_created"]),
+        "SortOrder": "Ascending" if (sort_order or default_order).casefold() == "asc" else "Descending",
+    }
+
+
+def emby_browse_names(
+    cfg: EmbyBrowseConfig, query: MediaServerBrowseIndexQuery,
+) -> Iterator[list[MediaServerBrowseName]]:
+    """
+    按上游名称排序分页读取条目标识、名称和类型，省略图片和用户数据投影。
+
+    :param cfg: 与海报分页相同的媒体服务器认证配置
+    :param query: 当前媒体库筛选和名称排序
+    :yields: 保留服务端原始位置的名称页
+    :raises MediaServerBrowseIndexUnavailable: 上游响应失败，不能生成完整索引
+    """
+    if not cfg.host or not cfg.user_id:
+        raise MediaServerBrowseIndexUnavailable("无法确认媒体服务器浏览身份")
+    params = _browse_query_params(
+        library_id=query.library_id, parent_id=None, item_type=query.item_type, genre=query.genre, year=query.year,
+        played_filter=query.played_filter, keyword=query.keyword, sort_by="name", sort_order=query.sort_order,
+    )
+    params.update({"EnableImages": "false", "EnableUserData": "false"})
+    url = f"{cfg.host}{cfg.api_prefix}Users/{cfg.user_id}/Items"
+    batch: list[MediaServerBrowseName] = []
+    try:
+        for offset, raw in enumerate(iter_emby_items(cfg.request_factory(), url, _api_params(cfg, params))):
+            batch.append(MediaServerBrowseName(
+                offset, str(raw.get("Id") or "").strip(),
+                str(raw.get("Name") or "").strip(), str(raw.get("Type") or ""),
+            ))
+            if len(batch) == _BROWSE_NAME_BATCH:
+                yield batch
+                batch = []
+        if batch:
+            yield batch
+    except (ConnectionError, AttributeError, ValueError) as err:
+        raise MediaServerBrowseIndexUnavailable("读取媒体服务器名称页失败") from err
+
+
 def emby_browse_items(
     cfg: EmbyBrowseConfig,
     *,
@@ -746,15 +867,6 @@ def emby_browse_items(
     """
     if not cfg.host or not cfg.user_id:
         return None
-    default_types = "Movie,Series,MusicAlbum,BoxSet,Episode" if parent_id else "Movie,Series,MusicAlbum,BoxSet"
-    resolved_types = _ITEM_TYPE_MAP.get(str(item_type or "").strip().casefold()) or (
-        item_type if item_type else default_types
-    )
-    sort_key = (sort_by or "date_created").strip().casefold()
-    emby_sort = _SORT_BY_MAP.get(sort_key, _SORT_BY_MAP["date_created"])
-    default_order = "asc" if sort_key == "name" else "desc"
-    resolved_order = "Ascending" if (sort_order or default_order).casefold() == "asc" else "Descending"
-    filters = "IsPlayed" if played_filter == "played" else ("IsUnplayed" if played_filter == "unplayed" else None)
     safe_start = max(0, int(start_index))
     safe_limit = max(1, min(int(limit), 100))
 
@@ -762,15 +874,10 @@ def emby_browse_items(
     params = _api_params(
         cfg,
         {
-            "ParentId": parent_id or library_id,
-            "Recursive": "false" if parent_id else "true",
-            "IncludeItemTypes": resolved_types,
-            "Genres": genre,
-            "Years": str(year) if year else None,
-            "Filters": filters,
-            "SearchTerm": keyword.strip() if keyword and keyword.strip() else None,
-            "SortBy": emby_sort,
-            "SortOrder": resolved_order,
+            **_browse_query_params(
+                library_id=library_id, parent_id=parent_id, item_type=item_type, genre=genre, year=year,
+                played_filter=played_filter, keyword=keyword, sort_by=sort_by, sort_order=sort_order,
+            ),
             "Fields": _BROWSE_FIELDS,
             "EnableUserData": "true",
             "StartIndex": safe_start,
@@ -785,13 +892,15 @@ def emby_browse_items(
         raw_items = payload.get("Items") or []
         items = [built for raw in raw_items if isinstance(raw, Mapping) and (built := _build_browse_item(cfg, raw))]
         total_raw = payload.get("TotalRecordCount")
-        total = int(total_raw) if isinstance(total_raw, int) else (safe_start + len(items))
+        next_start_index = safe_start + len(raw_items)
+        total = int(total_raw) if isinstance(total_raw, int) else next_start_index
         return MediaServerBrowsePage(
             items=items,
             total_count=total,
             start_index=safe_start,
             limit=safe_limit,
-            has_more=(safe_start + len(items)) < total,
+            has_more=next_start_index < total,
+            next_start_index=next_start_index,
         )
     except Exception as err:
         logger.error(f"浏览 {cfg.server_type} 媒体库失败：{err}")
@@ -898,12 +1007,61 @@ def _build_emby_ratings(
     return items
 
 
+def _fetch_parts(cfg: EmbyBrowseConfig, raw: Mapping[str, Any]) -> list[MediaServerPartItem]:
+    """
+    为已确认的分卷条目读取后续分段，组成包含首段的独立播放队列。
+
+    :param cfg: 与详情查询相同的用户身份和请求配置
+    :param raw: 当前版本首段的原始详情，不能改用另一版本的首段
+    :return: 按服务端顺序排列的全部分段；接口不支持、请求失败或响应无效时为空
+    """
+    try:
+        item_id = str(raw["Id"])
+        response = cfg.request_factory().get_res(
+            f"{cfg.host}{cfg.api_prefix}Videos/{quote(item_id, safe='')}/AdditionalParts",
+            _api_params(cfg, {"UserId": cfg.user_id}),
+        )
+        if response is None or response.status_code != 200:
+            return []
+        payload = response.json()
+        additional = payload.get("Items") if isinstance(payload, Mapping) else None
+        if not isinstance(additional, list) or not additional:
+            return []
+        parts: list[MediaServerPartItem] = []
+        seen: set[str] = set()
+        for index, part in enumerate([raw, *additional], start=1):
+            if not isinstance(part, Mapping):
+                return []
+            part_id = str(part.get("Id") or "").strip()
+            if not part_id or part_id in seen:
+                return []
+            seen.add(part_id)
+            sources = part.get("MediaSources") or []
+            source = next((s for s in sources if isinstance(s, Mapping) and s.get("Id")), {})
+            path = part.get("Path")
+            path = path if isinstance(path, str) else None
+            if path and "://" in path:
+                path = _sanitize_emby_strm_url(cfg, path)
+            parts.append(MediaServerPartItem(
+                item_id=part_id,
+                index=index,
+                name=str(part.get("Name") or "") or None,
+                duration_ms=_ticks_to_ms(part.get("RunTimeTicks")),
+                path=path,
+                media_source_id=str(source.get("Id") or "") or None,
+            ))
+        return parts
+    except Exception as err:
+        logger.debug(f"读取 {cfg.server_type} 分卷失败：{type(err).__name__}")
+        return []
+
+
 def emby_item_detail(cfg: EmbyBrowseConfig, item_id: str) -> Optional[MediaServerItemDetail]:
     """
-    查询 Emby 系单个条目的完整详情，含演职员、外部 ID、多版本及音轨字幕轨道。
+    查询 Emby 系单个条目的完整详情，含演职员、外部 ID、多版本、分卷及音轨字幕轨道。
 
     :param cfg: Emby 系协议配置
-    :param item_id: 媒体服务器条目标识
+    :param item_id: 媒体服务器条目标识；查询另一版本的分卷时传该版本自身的条目标识
     :return: 完整详情模型；条目不存在或请求失败时返回 None
     """
     if not cfg.host or not cfg.user_id or not item_id:
@@ -933,6 +1091,12 @@ def emby_item_detail(cfg: EmbyBrowseConfig, item_id: str) -> Optional[MediaServe
         if studio
     ]
     media_sources = _parse_media_sources(raw, cfg=cfg, item_id=base.item_id)
+    raw_part_count = raw.get("PartCount")
+    part_count = (
+        raw_part_count
+        if isinstance(raw_part_count, int) and not isinstance(raw_part_count, bool) and raw_part_count > 0
+        else None
+    )
     play_url = cfg.play_url_builder(base.item_id) if cfg.play_url_builder else None
     item_type = base.item_type
     season_count = raw.get("ChildCount") if item_type == "Series" and isinstance(raw.get("ChildCount"), int) else None
@@ -958,6 +1122,8 @@ def emby_item_detail(cfg: EmbyBrowseConfig, item_id: str) -> Optional[MediaServe
         season_count=season_count,
         episode_count=episode_count,
         media_sources=media_sources,
+        part_count=part_count,
+        parts=_fetch_parts(cfg, raw) if part_count and part_count > 1 else [],
         chapters=_parse_chapters(raw.get("Chapters"), base.duration_ms),
         ratings=_build_emby_ratings(base.rating, base.critic_rating, provider_ids),
         play_url=play_url,

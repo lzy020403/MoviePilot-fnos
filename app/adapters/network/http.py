@@ -28,6 +28,7 @@ from urllib3.exceptions import InsecureRequestWarning
 
 from app.runtime.correlation import with_correlation_header
 from app.runtime.log import logger
+from app.runtime.network import site_request_allowed
 from app.runtime.tasks import get_task_registry
 
 urllib3.disable_warnings(InsecureRequestWarning)
@@ -161,6 +162,35 @@ def _can_retry_proxy_tls12(url: str, proxies: Any, method: str) -> bool:
         and url.lower().startswith("https://")
         and method.upper() in _REQUESTS_RETRY_IDEMPOTENT_METHODS
     )
+
+
+def request_not_submitted(error: BaseException, *, socks_proxy: bool = False) -> bool:
+    """
+    判断请求异常是否发生在提交之前，调用方可据此安全重放。
+
+    连接建立阶段（DNS 解析、TCP 连接、代理隧道）失败时请求没有到达服务端，重放不会
+    产生重复副作用；读取响应阶段的异常无法确定服务端是否已处理，必须保守返回 False。
+
+    :param error: 请求失败时捕获的原始异常
+    :param socks_proxy: 本次请求是否经过 socks 代理；socks 代理可能在传输中断开
+    :return: 请求确定没有提交时返回 True
+    """
+    if isinstance(error, requests.exceptions.ConnectTimeout):
+        return True
+    if isinstance(error, requests.exceptions.ProxyError):
+        # http(s) 代理的 ProxyError 来自 CONNECT 隧道建立失败；socks 代理无法据此断言。
+        return not socks_proxy
+    if isinstance(error, requests.exceptions.ConnectionError):
+        cause = error.args[0] if error.args else None
+        return isinstance(
+            getattr(cause, "reason", None),
+            (
+                urllib3.exceptions.ConnectTimeoutError,
+                urllib3.exceptions.NameResolutionError,
+                urllib3.exceptions.NewConnectionError,
+            ),
+        )
+    return False
 
 
 def _build_tls12_context(verify: Union[bool, str]) -> ssl.SSLContext:
@@ -940,6 +970,16 @@ class RequestUtils:
                 except Exception:
                     pass
 
+    def _prepare_request_cookies(self, kwargs: dict[str, Any]) -> None:
+        """
+        将站点 Cookie 字符串转换为 requests 接受的字典，并保留显式 CookieJar。
+        """
+        request_cookies = kwargs.get("cookies")
+        if isinstance(request_cookies, str):
+            kwargs["cookies"] = cookie_parse(request_cookies)
+        else:
+            kwargs.setdefault("cookies", self._cookies)
+
     def request(
         self, method: str, url: str, raise_exception: bool = False, **kwargs: Any
     ) -> Optional[Response]:
@@ -953,6 +993,8 @@ class RequestUtils:
         :return: HTTP响应对象
         :raises requests.exceptions.RequestException: 请求失败且 raise_exception=True
         """
+        if not site_request_allowed(url):
+            return None
         if self._session is None:
             req_method = requests.request
         else:
@@ -960,12 +1002,7 @@ class RequestUtils:
         kwargs["headers"] = with_correlation_header(
             kwargs.get("headers", self._headers)
         )
-        request_cookies = kwargs.get("cookies")
-        if isinstance(request_cookies, str):
-            # requests 的请求准备阶段仅支持字典或 CookieJar，站点配置仍以字符串保存。
-            kwargs["cookies"] = cookie_parse(request_cookies)
-        else:
-            kwargs.setdefault("cookies", self._cookies)
+        self._prepare_request_cookies(kwargs)
         kwargs.setdefault("proxies", self._proxies)
         kwargs.setdefault("timeout", self._timeout)
         kwargs.setdefault("verify", self._verify)
@@ -1566,6 +1603,7 @@ class AsyncRequestUtils:
         max_keepalive_connections: int = _DEFAULT_MAX_KEEPALIVE_CONNECTIONS,
         max_connections: int = _DEFAULT_MAX_CONNECTIONS,
         keepalive_expiry: int = _DEFAULT_KEEPALIVE_EXPIRY,
+        use_shared_transport: bool = True,
     ):
         """
         配置异步 HTTP 客户端选项，外部传入的客户端由调用方管理。
@@ -1590,6 +1628,7 @@ class AsyncRequestUtils:
         :param max_keepalive_connections: 共享 AsyncHTTPTransport 的最大 keep-alive 连接数
         :param max_connections: 共享 AsyncHTTPTransport 的最大连接数
         :param keepalive_expiry: 共享 AsyncHTTPTransport 的 keep-alive 连接过期时间（秒）
+        :param use_shared_transport: 是否复用宿主连接池；关闭时由单次请求客户端读取环境代理并自行释放连接
         """
         self._proxies = self._convert_proxies_for_httpx(proxies)
         self._client = client
@@ -1601,6 +1640,7 @@ class AsyncRequestUtils:
         self._max_keepalive_connections = max_keepalive_connections
         self._max_connections = max_connections
         self._keepalive_expiry = keepalive_expiry
+        self._use_shared_transport = use_shared_transport
         if not content_type:
             content_type = "application/x-www-form-urlencoded; charset=UTF-8"
         if headers:
@@ -1743,6 +1783,8 @@ class AsyncRequestUtils:
         :return: HTTP响应对象
         :raises httpx2.RequestError: 请求失败且 raise_exception=True
         """
+        if not site_request_allowed(url):
+            return None
         # 运行时 self._cookies 只能是 dict | None（cookie_parse 默认 array=False 返回 dict）
         cookies_dict: Optional[dict[str, Any]] = self._cookies if isinstance(self._cookies, dict) else None
 
@@ -1866,6 +1908,28 @@ class AsyncRequestUtils:
                 raise
             return None
 
+    def _shared_transport(
+        self, verify: _VerifySetting, http2: bool,
+    ) -> Optional[httpx2.AsyncHTTPTransport]:
+        """
+        按请求配置选择连接池。需要沿用环境代理路由的客户端可使用请求独占连接。
+
+        :param verify: 本次请求的证书校验配置
+        :param http2: 本次请求是否启用 HTTP/2
+        :return: 当前事件循环的连接池；禁用复用时为空
+        """
+        if not self._use_shared_transport:
+            return None
+        return _get_shared_async_transport(
+            proxy=self._proxies,
+            verify=verify,
+            http2=http2,
+            trust_env=self._trust_env,
+            max_keepalive_connections=self._max_keepalive_connections,
+            max_connections=self._max_connections,
+            keepalive_expiry=self._keepalive_expiry,
+        )
+
     async def _dispatch_request(
         self, http2: bool, cookies_dict: Optional[dict[str, Any]], method: str, url: str,
         raise_exception: bool, verify: Optional[_VerifySetting] = None, **kwargs: Any
@@ -1877,15 +1941,7 @@ class AsyncRequestUtils:
         # AsyncClient 持有的 cookie jar 仅存活于本次请求 lifecycle，
         # 既复用握手又彻底避免 jar 跨调用累积。
         request_verify = self._verify if verify is None else verify
-        transport = _get_shared_async_transport(
-            proxy=self._proxies,
-            verify=request_verify,
-            http2=http2,
-            trust_env=self._trust_env,
-            max_keepalive_connections=self._max_keepalive_connections,
-            max_connections=self._max_connections,
-            keepalive_expiry=self._keepalive_expiry,
-        )
+        transport = self._shared_transport(request_verify, http2)
         if transport is not None:
             # 用 _NonClosingTransportProxy 包装共享 transport，吞掉 AsyncClient.__aexit__
             # 传播下来的 transport.__aexit__，避免每次 async with 退出都把共享连接池清空。
@@ -1899,7 +1955,7 @@ class AsyncRequestUtils:
                     client, method, url, raise_exception, **kwargs
                 )
 
-        # 兜底：没有运行中的事件循环时，临时客户端走完即关
+        # 不复用连接池时，临时客户端随本次请求关闭。
         async with httpx2.AsyncClient(
             http2=http2,
             proxy=self._proxies,
@@ -2153,15 +2209,7 @@ class AsyncRequestUtils:
                     if cookies_dict is not None:
                         kwargs.setdefault("cookies", cookies_dict)
                 else:
-                    transport = _get_shared_async_transport(
-                        proxy=self._proxies,
-                        verify=verify,
-                        http2=use_http2,
-                        trust_env=self._trust_env,
-                        max_keepalive_connections=self._max_keepalive_connections,
-                        max_connections=self._max_connections,
-                        keepalive_expiry=self._keepalive_expiry,
-                    )
+                    transport = self._shared_transport(verify, use_http2)
                     if transport is not None:
                         client = await stack.enter_async_context(
                             httpx2.AsyncClient(

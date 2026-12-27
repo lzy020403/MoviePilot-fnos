@@ -7,14 +7,18 @@ import json
 import mimetypes
 import re
 import socket
+import threading
+from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
+import anyio
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException, Request, status
 from fastapi.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from app.adapters.network.http import HttpTlsError, RequestUtils
 from app.runtime.settings import get_runtime_setting
@@ -25,6 +29,9 @@ _STREAM_CHUNK_SIZE = 256 * 1024
 _AUDIO_STREAM_CHUNK_SIZE = 64 * 1024
 _STRM_MAX_BYTES = 16 * 1024
 _STREAM_MAX_REDIRECTS = 5
+# 跨源 302 重定向时允许保留的非敏感请求头，保证 302 网关签链 UA 与 CDN 取流 UA 一致
+_CROSS_ORIGIN_SAFE_HEADERS = frozenset({"user-agent"})
+_MAX_STREAM_USER_AGENT_LENGTH = 512
 _FILE_TICKET_PREFIX = "file."
 _FILE_TICKET_TTL_SECONDS = 6 * 60 * 60
 _VIDEO_EXTENSIONS = frozenset(
@@ -186,7 +193,7 @@ def _file_stream_ticket_media_type(item_id: str) -> str:
 
 
 def _create_storage_file_stream_ticket(
-    fileitem: _SchemaFileItem, user_id: int, media_type: str = "video"
+    fileitem: _SchemaFileItem, user_id: int, media_type: str = "video", *, storage_type: Optional[str] = None,
 ) -> str:
     """
     为远端存储（SMB / OpenList / 阿里云盘 / 115 等）媒体文件创建带用途和有效期的加密播放票据。
@@ -194,6 +201,7 @@ def _create_storage_file_stream_ticket(
     :param fileitem: 已通过管理权限与存储存在性校验的远端文件项
     :param user_id: 签发票据的当前用户主键
     :param media_type: 原生播放器使用的媒体类型（video / audio）
+    :param storage_type: 已配置实例的冻结提供方类型；旧的无配置插件票据可省略
     :return: URL 安全的 `file.` 票据标识
     :raises HTTPException: 路径无效或序列化超限时
     """
@@ -220,6 +228,7 @@ def _create_storage_file_stream_ticket(
             "media_type": media_type,
             "user_id": user_id,
             "fileitem": compact_item,
+            **({"storage_type": storage_type} if storage_type is not None else {}),
         },
         separators=(",", ":"),
     ).encode("utf-8")
@@ -228,11 +237,17 @@ def _create_storage_file_stream_ticket(
 
 
 def _resolve_storage_file_stream_ticket(
-    item_id: str, user_id: Optional[int]
+    item_id: str, user_id: Optional[int], *, validate_storage: Optional[Callable[[str, str], bool]] = None,
 ) -> Optional[tuple[_SchemaFileItem, str]]:
     """
     若票据属于远端存储文件票据（`purpose="storage-file"`），校验并还原 `(FileItem, media_type)`；
     若属于本地文件票据则返回 None，交由 `_resolve_file_stream_ticket` 处理。
+
+    :param item_id: 加密票据标识
+    :param user_id: 当前认证用户
+    :param validate_storage: 宿主账号与冻结类型的实时验证端口；纯解码调用可省略
+    :return: 已认证的文件与媒体类型，非远端票据返回 None
+    :raises HTTPException: 票据无效、过期或账号不再匹配时返回不存在
     """
     token = item_id.removeprefix(_FILE_TICKET_PREFIX)
     if not re.fullmatch(r"[A-Za-z0-9_-]{64,4096}", token):
@@ -247,7 +262,14 @@ def _resolve_storage_file_stream_ticket(
     if payload.get("purpose") != "storage-file":
         return None
     raw_item = payload.get("fileitem")
-    if not isinstance(raw_item, dict) or not raw_item.get("storage") or not raw_item.get("path"):
+    if (not isinstance(raw_item, dict) or not isinstance(raw_item.get("storage"), str)
+            or not raw_item["storage"] or not isinstance(raw_item.get("path"), str) or not raw_item["path"]):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到已入库媒体")
+    storage_type = payload.get("storage_type")
+    if storage_type is not None and (
+        not isinstance(storage_type, str) or not storage_type
+        or (validate_storage is not None and not validate_storage(raw_item["storage"], storage_type))
+    ):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到已入库媒体")
     media_type = "audio" if payload.get("media_type") == "audio" else "video"
     return _SchemaFileItem(**raw_item), media_type
@@ -661,6 +683,76 @@ def _parse_range_header(range_header: Optional[str], size: int) -> tuple[int, in
     return start, end, status.HTTP_206_PARTIAL_CONTENT
 
 
+def _make_once_closer(close: Callable[[], None]) -> Callable[[], None]:
+    """
+    将流清理回调包装为线程安全的单次执行函数，防止正常结束与断开清理重复关闭。
+
+    :param close: 实际释放底层句柄或上游连接池的回调
+    :return: 仅首次调用生效的幂等清理函数
+    """
+    lock = threading.Lock()
+    closed = False
+
+    def close_once() -> None:
+        """
+        若尚未关闭则释放底层资源。
+        """
+        nonlocal closed
+        with lock:
+            if closed:
+                return
+            closed = True
+        close()
+
+    return close_once
+
+
+class _ManagedStreamingResponse(StreamingResponse):
+    """
+    带确定性资源释放回调的流式响应。
+
+    Starlette 的 ``StreamingResponse`` 在首块发出前断开或流中途被取消时不会主动关闭
+    同步生成器；本子类在 ASGI 生命周期退出时通过屏蔽取消的工作线程调用幂等清理回调，
+    保证本地文件、SMB 句柄与上游 HTTP 会话及时释放且不阻塞事件循环。
+    """
+
+    def __init__(
+        self,
+        content: Iterator[bytes],
+        *,
+        on_close: Callable[[], None],
+        status_code: int = 200,
+        headers: Optional[Mapping[str, str]] = None,
+        media_type: Optional[str] = None,
+    ) -> None:
+        """
+        绑定流式内容迭代器与幂等资源清理回调。
+
+        :param content: 输出媒体字节块的同步迭代器
+        :param on_close: 响应结束、客户端断开或任务取消时执行的幂等清理回调
+        :param status_code: HTTP 响应状态码
+        :param headers: 附加 HTTP 响应头
+        :param media_type: 响应内容 MIME 类型
+        """
+        super().__init__(
+            content,
+            status_code=status_code,
+            headers=headers,
+            media_type=media_type,
+        )
+        self._on_close = on_close
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """
+        发送流式响应，并在正常结束、客户端断开或取消后确保在工作线程释放底层资源。
+        """
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(self._on_close)
+
+
 def _seekable_stream_response(
     stream: Any,
     size: int,
@@ -675,10 +767,11 @@ def _seekable_stream_response(
     - 音频文件显式返回 IANA MIME 并采用 64KB 分片，便于移动端播放器边缓冲边播放；
     - 支持 `HEAD` 元数据/Range 探测请求。
     """
+    close_stream = _make_once_closer(stream.close)
     try:
         start, end, response_status = _parse_range_header(range_header, size)
     except HTTPException:
-        stream.close()
+        close_stream()
         raise
     length = max(0, end - start + 1)
     headers = {
@@ -698,7 +791,7 @@ def _seekable_stream_response(
     chunk_size = _AUDIO_STREAM_CHUNK_SIZE if suffix in _AUDIO_EXTENSIONS else _STREAM_CHUNK_SIZE
 
     if head_only:
-        stream.close()
+        close_stream()
         return StreamingResponse(
             iter(()),
             status_code=response_status,
@@ -720,10 +813,11 @@ def _seekable_stream_response(
                 remaining -= len(chunk)
                 yield chunk
         finally:
-            stream.close()
+            close_stream()
 
-    return StreamingResponse(
+    return _ManagedStreamingResponse(
         chunks(),
+        on_close=close_stream,
         status_code=response_status,
         media_type=content_type or "application/octet-stream",
         headers=headers,
@@ -747,10 +841,13 @@ def _file_stream_response(
     :param head_only: 为 True 时只返回响应头而不输出正文
     :return: 带正确长度及 Content-Range 的流式响应
     """
+    file: Optional[Any] = None
     try:
         file = path.open("rb")
         size = path.stat().st_size
     except OSError:
+        if file is not None:
+            file.close()
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="媒体文件不可读取") from None
     return _seekable_stream_response(file, size, path.name, range_header, head_only=head_only)
 
@@ -769,6 +866,66 @@ def _validate_range_syntax(range_header: Optional[str]) -> None:
             status_code=status.HTTP_416_RANGE_NOT_SATISFIABLE,
             detail="请求的字节范围无效",
         )
+
+
+def _sanitize_stream_user_agent(raw_value: Optional[str]) -> Optional[str]:
+    """
+    清理客户端传入的 User-Agent 请求头，移除控制字符并限制长度以防止请求头注入。
+
+    :param raw_value: 客户端原始 User-Agent 请求头值
+    :return: 可安全透传给上游媒体服务器和重定向目标的 User-Agent；为空时返回 None
+    """
+    if not raw_value:
+        return None
+    cleaned = "".join(ch for ch in str(raw_value) if 0x20 <= ord(ch) != 0x7F).strip()
+    if not cleaned:
+        return None
+    return cleaned[:_MAX_STREAM_USER_AGENT_LENGTH]
+
+
+def _merge_stream_user_agent(
+    extra_headers: Optional[dict[str, str]],
+    client_user_agent: Optional[str],
+) -> Optional[dict[str, str]]:
+    """
+    将清洗后的客户端 User-Agent 合并进上游流请求头。
+
+    若调用方或云存储适配器已显式提供 User-Agent，则优先保留既有值，避免覆盖特定存储的签链头。
+
+    :param extra_headers: 既有的上游请求头字典
+    :param client_user_agent: 当前播放器请求的 User-Agent 头
+    :return: 合并后的请求头字典；无任何可用头时返回 None
+    """
+    merged = {str(k): str(v) for k, v in (extra_headers or {}).items() if k and v}
+    if not any(key.casefold() == "user-agent" for key in merged):
+        sanitized_ua = _sanitize_stream_user_agent(client_user_agent)
+        if sanitized_ua:
+            merged["User-Agent"] = sanitized_ua
+    return merged or None
+
+
+def _build_upstream_hop_headers(
+    extra_headers: Optional[dict[str, str]],
+    *,
+    same_origin: bool,
+    range_header: Optional[str],
+) -> dict[str, str]:
+    """
+    构造单跳上游流请求的 HTTP 头，跨源重定向时仅保留非敏感白名单头。
+
+    :param extra_headers: 调用方提供的上游请求头
+    :param same_origin: 当前跳是否与初始上游地址同源
+    :param range_header: 可选客户端 Range 请求头
+    :return: 本跳发往上游的 HTTP 请求头字典
+    """
+    headers = {"Accept-Encoding": "identity"}
+    if extra_headers:
+        for header_name, header_value in extra_headers.items():
+            if header_name and header_value and (same_origin or header_name.casefold() in _CROSS_ORIGIN_SAFE_HEADERS):
+                headers[header_name] = header_value
+    if range_header:
+        headers["Range"] = range_header
+    return headers
 
 
 def _stream_origin(url: str) -> tuple[str, str, int]:
@@ -849,12 +1006,13 @@ def _open_upstream_stream(
     """
     打开媒体服务器或 STRM 上游流，并逐跳验证重定向地址。
 
-    仅在与初始上游完全同源的请求上附带 `extra_headers`，跨源重定向到网盘 CDN 等外部目标时自动剥离。
+    仅在与初始上游完全同源的请求上附带完整 `extra_headers`；跨源重定向到网盘 CDN 等外部目标时自动剥离凭据与会话头，
+    仅保留白名单内的非敏感 `User-Agent`，确保 302 网关签链 UA 与最终 CDN 取流 UA 保持一致。
 
     :param url: 媒体服务器原始流或已解析的 STRM 地址
     :param range_header: 客户端 Range 请求头
     :param configured_hosts: 管理员明确配置的媒体服务器与存储主机名
-    :param extra_headers: 可选仅发往同源媒体服务器的会话关联请求头
+    :param extra_headers: 可选上游请求头（同源保留全部，跨源仅保留白名单非敏感头）
     :return: 上游响应、负责关闭响应的上下文和 HTTP 客户端
     :raises HTTPException: 上游不可用、目标不安全或重定向次数超限时
     """
@@ -865,11 +1023,11 @@ def _open_upstream_stream(
     try:
         for _ in range(_STREAM_MAX_REDIRECTS + 1):
             _validate_stream_url(current_url, configured_hosts=configured_hosts)
-            headers = {"Accept-Encoding": "identity"}
-            if extra_headers and _stream_origin(current_url) == initial_origin:
-                headers.update(extra_headers)
-            if range_header:
-                headers["Range"] = range_header
+            headers = _build_upstream_hop_headers(
+                extra_headers,
+                same_origin=_stream_origin(current_url) == initial_origin,
+                range_header=range_header,
+            )
             response, context, active_client, insecure_client = _enter_upstream_hop(
                 current_url,
                 headers,
@@ -919,48 +1077,58 @@ def _remote_stream_response(
     upstream, context, client = _open_upstream_stream(
         url, range_header, configured_hosts, extra_headers=extra_headers
     )
-    if upstream.status_code == status.HTTP_416_RANGE_NOT_SATISFIABLE:
-        headers = {key: upstream.headers[key] for key in ("Content-Range", "Accept-Ranges") if key in upstream.headers}
-        context.__exit__(None, None, None)
-        client.close()
-        raise HTTPException(
-            status_code=status.HTTP_416_RANGE_NOT_SATISFIABLE,
-            detail="请求的字节范围无效",
-            headers=headers,
-        )
-    if upstream.status_code not in {status.HTTP_200_OK, status.HTTP_206_PARTIAL_CONTENT}:
-        context.__exit__(None, None, None)
-        client.close()
-        mapped_status = {
-            status.HTTP_404_NOT_FOUND: status.HTTP_404_NOT_FOUND,
-            status.HTTP_405_METHOD_NOT_ALLOWED: status.HTTP_501_NOT_IMPLEMENTED,
-            status.HTTP_501_NOT_IMPLEMENTED: status.HTTP_501_NOT_IMPLEMENTED,
-        }.get(upstream.status_code, status.HTTP_502_BAD_GATEWAY)
-        raise HTTPException(status_code=mapped_status, detail="STRM 上游媒体读取失败")
-    content_type = upstream.headers.get("Content-Type", "").split(";", 1)[0].strip().casefold()
-    if content_type in {"text/html", "application/xhtml+xml", "application/json"}:
-        context.__exit__(None, None, None)
-        client.close()
-        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="上游未返回媒体文件流")
-    if range_header and upstream.status_code != status.HTTP_206_PARTIAL_CONTENT:
-        context.__exit__(None, None, None)
-        client.close()
-        raise HTTPException(
-            status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail="STRM 上游不支持 Range，无法提供可靠跳转",
-        )
-    response_headers = {
-        key: upstream.headers[key]
-        for key in ("Accept-Ranges", "Content-Length", "Content-Range", "ETag", "Last-Modified")
-        if key in upstream.headers
-    }
-    response_headers["Cache-Control"] = "private, no-store"
-    media_type = upstream.headers.get("Content-Type", "application/octet-stream")
-    upstream_status = upstream.status_code
+
+    def _close_upstream() -> None:
+        """
+        先退出上游响应上下文再关闭 HTTP 客户端，互不阻断释放。
+        """
+        try:
+            context.__exit__(None, None, None)
+        finally:
+            client.close()
+
+    close_upstream = _make_once_closer(_close_upstream)
+    try:
+        if upstream.status_code == status.HTTP_416_RANGE_NOT_SATISFIABLE:
+            headers = {
+                key: upstream.headers[key]
+                for key in ("Content-Range", "Accept-Ranges")
+                if key in upstream.headers
+            }
+            raise HTTPException(
+                status_code=status.HTTP_416_RANGE_NOT_SATISFIABLE,
+                detail="请求的字节范围无效",
+                headers=headers,
+            )
+        if upstream.status_code not in {status.HTTP_200_OK, status.HTTP_206_PARTIAL_CONTENT}:
+            mapped_status = {
+                status.HTTP_404_NOT_FOUND: status.HTTP_404_NOT_FOUND,
+                status.HTTP_405_METHOD_NOT_ALLOWED: status.HTTP_501_NOT_IMPLEMENTED,
+                status.HTTP_501_NOT_IMPLEMENTED: status.HTTP_501_NOT_IMPLEMENTED,
+            }.get(upstream.status_code, status.HTTP_502_BAD_GATEWAY)
+            raise HTTPException(status_code=mapped_status, detail="STRM 上游媒体读取失败")
+        content_type = upstream.headers.get("Content-Type", "").split(";", 1)[0].strip().casefold()
+        if content_type in {"text/html", "application/xhtml+xml", "application/json"}:
+            raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="上游未返回媒体文件流")
+        if range_header and upstream.status_code != status.HTTP_206_PARTIAL_CONTENT:
+            raise HTTPException(
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                detail="STRM 上游不支持 Range，无法提供可靠跳转",
+            )
+        response_headers = {
+            key: upstream.headers[key]
+            for key in ("Accept-Ranges", "Content-Length", "Content-Range", "ETag", "Last-Modified")
+            if key in upstream.headers
+        }
+        response_headers["Cache-Control"] = "private, no-store"
+        media_type = upstream.headers.get("Content-Type", "application/octet-stream")
+        upstream_status = upstream.status_code
+    except Exception:
+        close_upstream()
+        raise
 
     if head_only:
-        context.__exit__(None, None, None)
-        client.close()
+        close_upstream()
         return StreamingResponse(
             iter(()),
             status_code=upstream_status,
@@ -979,11 +1147,11 @@ def _remote_stream_response(
                 if chunk:
                     yield chunk
         finally:
-            context.__exit__(None, None, None)
-            client.close()
+            close_upstream()
 
-    return StreamingResponse(
+    return _ManagedStreamingResponse(
         chunks(),
+        on_close=close_upstream,
         status_code=upstream_status,
         media_type=media_type,
         headers=response_headers,

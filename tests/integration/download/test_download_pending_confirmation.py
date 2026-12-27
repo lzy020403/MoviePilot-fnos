@@ -252,11 +252,20 @@ def test_confirm_pending_download_selects_episodes_when_paused_tv_task_appears()
         [{"hash": expected_hash, "state": "pausedDL", "tags": "MOVIEPILOT"}],
         False,
     )
-    server.get_files.side_effect = lambda *_a, **_kw: [
+    files = [
         {"id": 0, "name": "Show.S01/Show.S01E01.mkv", "priority": 1, "progress": 0, "size": 1024},
         {"id": 1, "name": "Show.S01/Show.S01E02.mkv", "priority": 1, "progress": 0, "size": 1024},
     ]
-    server.set_files.return_value = True
+
+    def _apply_set_files(**kwargs):
+        target_ids = set(kwargs.get("file_ids") or ())
+        for item in files:
+            if item["id"] in target_ids:
+                item["priority"] = kwargs.get("priority")
+        return True
+
+    server.get_files.side_effect = lambda *_a, **_kw: [dict(item) for item in files]
+    server.set_files.side_effect = _apply_set_files
     server.start_torrents.return_value = True
     server.get_content_layout.return_value = "Original"
     server.is_force_resume.return_value = False
@@ -271,15 +280,12 @@ def test_confirm_pending_download_selects_episodes_when_paused_tv_task_appears()
     assert result is not None
     assert result.status is PendingDownloadCheckStatus.CONFIRMED
     assert result.download_hash == expected_hash
+    # 文件 0 初始优先级已为 1，确认文件 1 变为 0 后不再重复触发竞争性的第二次 set_files。
+    assert server.set_files.call_count == 1
     assert server.set_files.call_args_list[0].kwargs == {
         "torrent_hash": expected_hash,
         "file_ids": [1],
         "priority": 0,
-    }
-    assert server.set_files.call_args_list[1].kwargs == {
-        "torrent_hash": expected_hash,
-        "file_ids": [0],
-        "priority": 1,
     }
     server.start_torrents.assert_called_once_with(expected_hash)
 
@@ -388,7 +394,13 @@ def test_tv_batch_blocks_same_season_and_episodes_on_unconfirmed_without_blockin
     assert set(remaining["tmdb:1399"]) == {1}
 
 
-def test_unconfirmed_submission_persists_sanitized_pending_and_reconciles_to_history_and_subscription():
+@pytest.mark.parametrize("confirmation_message, expected_owner", [
+    ("添加下载成功", "owner-alice"),
+    (DOWNLOAD_TASK_ALREADY_EXISTS, None),
+])
+def test_unconfirmed_submission_persists_sanitized_pending_and_reconciles_to_history_and_subscription(
+    confirmation_message, expected_owner,
+):
     """
     端到端闭环：qB 超时写入脱敏待确认记录 -> 下一轮拦住替代版本 -> 延迟落地后核对补记历史并完成订阅。
     """
@@ -434,6 +446,7 @@ def test_unconfirmed_submission_persists_sanitized_pending_and_reconciles_to_his
         label=None,
         custom_words=None,
         governance=governance,
+        owner_identity="owner-alice",
     )
     assert download_hash is None
     assert is_unconfirmed_download_message(error_msg)
@@ -446,6 +459,10 @@ def test_unconfirmed_submission_persists_sanitized_pending_and_reconciles_to_his
     assert record.subscription_id == 42
     assert record.downloader == "qb"
     assert record.payload is not None
+    assert record.payload["owner_identity"] == "owner-alice"
+    task_reference = str(record.payload["task_reference"])
+    assert len(task_reference) == 32
+    assert chain.download.call_args.kwargs["label"] is None
     serialized_text = str(record.payload)
     assert "passkey=secret" not in serialized_text
     assert "pass=secret" not in serialized_text
@@ -476,7 +493,7 @@ def test_unconfirmed_submission_persists_sanitized_pending_and_reconciles_to_his
             downloader="qb",
             download_hash=hash_a,
             layout="Original",
-            message="添加下载成功",
+            message=confirmation_message,
         )
     )
     chain._resolve_actual_download_dir = MagicMock(return_value=Path("/downloads/movies"))
@@ -491,6 +508,8 @@ def test_unconfirmed_submission_persists_sanitized_pending_and_reconciles_to_his
     assert len(settled_calls) == 1
     assert settled_calls[0]["download_hash"] == hash_a
     assert settled_calls[0]["downloader"] == "qb"
+    assert settled_calls[0]["owner_identity"] == expected_owner
+    assert settled_calls[0]["task_reference"] == (task_reference if expected_owner else None)
 
     # 验证 SubscribeChain 接到回执后能够完成对应电影订阅。
     subscribe = SubscriptionSnapshot(
@@ -699,7 +718,7 @@ def test_transfer_chain_reconciles_pending_before_scanning_completed_torrents():
 
     original_helper = transfer_queue.DirectoryHelper
     transfer_queue.DirectoryHelper = lambda: SimpleNamespace(
-        get_download_dirs=lambda: [SimpleNamespace(monitor_type="downloader")]
+        get_download_dirs=lambda: [SimpleNamespace(monitor_type="downloader", media_type=None)]
     )
     try:
         chain.process()

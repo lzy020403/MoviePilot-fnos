@@ -2,10 +2,9 @@
 影视和音乐推荐聚合、分页缓存与定期刷新。
 """
 
-from typing import Any, Callable, List, Optional, Protocol, Sequence, TypeVar
-
-# 导入时为 Pillow 注册 AVIF 解码能力，因此需要保留未直接引用的模块。
-import pillow_avif  # noqa: F401  # pylint: disable=unused-import
+import inspect
+from functools import wraps
+from typing import Any, Callable, List, Optional, Protocol, Sequence, TypeVar, cast
 
 from app.application.image import ImageHelper
 from app.chain.bangumi import BangumiChain
@@ -17,6 +16,7 @@ from app.domain.context import MusicInfo
 from app.foundation.singleton import Singleton
 from app.runtime.cache import cached, fresh
 from app.runtime.execution import log_execution_time
+from app.runtime.features import music_enabled
 from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
 from app.schemas.media import normalize_media_source
@@ -30,6 +30,34 @@ from app.schemas.types import (
 _RecommendationFunction = TypeVar("_RecommendationFunction", bound=Callable[..., object])
 
 
+def _music_recommendation(function: _RecommendationFunction) -> _RecommendationFunction:
+    """
+    在推荐缓存读取前检查音乐开关，保留缓存以便重新开启时复用。
+    """
+    if inspect.iscoroutinefunction(function):
+        @wraps(function)
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            """
+            音乐关闭时不进入异步榜单、来源或缓存分支。
+            """
+            if not music_enabled():
+                return []
+            return await function(*args, **kwargs)
+
+        return cast(_RecommendationFunction, async_wrapper)
+
+    @wraps(function)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        """
+        音乐关闭时不进入同步榜单、来源或缓存分支。
+        """
+        if not music_enabled():
+            return []
+        return function(*args, **kwargs)
+
+    return cast(_RecommendationFunction, wrapper)
+
+
 def _cached_recommendation(ttl: int, region: str) -> Callable[[_RecommendationFunction], _RecommendationFunction]:
     """
     保留推荐方法签名，按既有区域和有效期缓存非空结果。
@@ -40,7 +68,7 @@ def _cached_recommendation(ttl: int, region: str) -> Callable[[_RecommendationFu
         应用同步或异步缓存，保留原始函数身份与返回载荷。
         """
         return cached(
-            ttl=ttl, region=region, skip_empty=True,
+            ttl=ttl, region=region, skip_empty=True, compress_memory_min_bytes=2048,
         )(function)
 
     return decorate
@@ -201,6 +229,7 @@ class RecommendChain(ChainBase, metaclass=Singleton):
         start = (normalized_page - 1) * normalized_count
         return cls._serialize_medias(medias[start:start + normalized_count])
 
+    @_music_recommendation
     def music_chart(
             self,
             range_name: str,
@@ -224,6 +253,7 @@ class RecommendChain(ChainBase, metaclass=Singleton):
             with_cover=with_cover,
         )
 
+    @_music_recommendation
     async def async_music_chart(
             self,
             range_name: str,
@@ -247,6 +277,7 @@ class RecommendChain(ChainBase, metaclass=Singleton):
             with_cover=with_cover,
         )
 
+    @_music_recommendation
     async def async_music_fresh_releases(
             self,
             days: int = 14,
@@ -274,6 +305,7 @@ class RecommendChain(ChainBase, metaclass=Singleton):
             with_cover=with_cover,
         )
 
+    @_music_recommendation
     def music_discover(
             self,
             media_source: MediaSource,
@@ -292,6 +324,7 @@ class RecommendChain(ChainBase, metaclass=Singleton):
         request = self._music_discover_request(page, count, entity, mode, tags, sort)
         return DoubanChain().music_discover(**request)
 
+    @_music_recommendation
     async def async_music_discover(
             self,
             media_source: MediaSource,
@@ -360,11 +393,10 @@ class RecommendChain(ChainBase, metaclass=Singleton):
             self.douban_tv_animation,
             self.douban_movie_hot,
             self.douban_tv_hot,
-            self.music_weekly,
-            self.music_douban,
+            *([self.music_weekly, self.music_douban] if music_enabled() else []),
         ]
 
-        recommends = []
+        poster_paths: list[str | None] = []
         methods_finished = set()
         total_requests = len(recommend_methods) * self.cache_max_pages
         finished_requests = 0
@@ -404,37 +436,38 @@ class RecommendChain(ChainBase, metaclass=Singleton):
                     logger.debug("All recommendation methods have finished fetching data. Ending pagination early.")
                     methods_finished.add(method)
                     continue
-                recommends.extend(data)
+                # 后续只用海报地址，媒体页的生命周期由推荐缓存负责。
+                poster_paths.extend(item.get("poster_path") for item in data)
+                del data
             # 如果所有方法都已经完成，提前结束循环
             if len(methods_finished) == len(recommend_methods):
                 break
 
         if progress_callback:
             progress_callback(value=90, text="推荐数据刷新完成，正在缓存海报 ...")
-        self.__cache_posters(recommends, progress_callback=progress_callback)
+        self.__cache_posters(poster_paths, progress_callback=progress_callback)
         logger.debug("Recommend data refresh completed.")
         if progress_callback:
             progress_callback(value=100, text="推荐缓存刷新完成")
 
     def __cache_posters(
             self,
-            datas: List[dict[str, Any]],
+            poster_paths: list[str | None],
             progress_callback: Optional[Callable[..., None]] = None,
     ) -> None:
         """
-        提取 poster_path 并缓存图片
+        按推荐列表原顺序缓存可用的海报。
 
-        :param datas: 数据列表
+        :param poster_paths: 与推荐条目对应的海报地址，缺失时为空
         :param progress_callback: 定时服务进度更新回调
         """
         if not self.runtime_config.global_image_cache:
             return
 
-        total_num = len(datas)
-        for index, data in enumerate(datas, start=1):
+        total_num = len(poster_paths)
+        for index, poster_path in enumerate(poster_paths, start=1):
             if runtime_stop_state.is_system_stopped:
                 return
-            poster_path = data.get("poster_path")
             if poster_path:
                 poster_url = poster_path.replace("original", "w500")
                 self.__fetch_and_save_image(poster_url)
@@ -475,6 +508,7 @@ class RecommendChain(ChainBase, metaclass=Singleton):
         )
         return self._serialize_medias(TmdbChain().tmdb_discover(**request))
 
+    @_music_recommendation
     @log_execution_time(logger=logger)
     @_cached_recommendation(ttl=recommend_ttl, region=recommend_cache_region)
     def music_weekly(self, page: Optional[int] = 1, count: Optional[int] = 30) -> List[dict[str, Any]]:
@@ -489,6 +523,7 @@ class RecommendChain(ChainBase, metaclass=Singleton):
         )
         return self._serialize_medias(medias)
 
+    @_music_recommendation
     @log_execution_time(logger=logger)
     @_cached_recommendation(ttl=recommend_ttl, region=recommend_cache_region)
     def music_douban(
@@ -719,6 +754,7 @@ class RecommendChain(ChainBase, metaclass=Singleton):
         )
         return self._serialize_medias(movies)
 
+    @_music_recommendation
     @log_execution_time(logger=logger)
     @_cached_recommendation(ttl=recommend_ttl, region=recommend_cache_region)
     async def async_music_weekly(self, page: Optional[int] = 1, count: Optional[int] = 30) -> List[dict[str, Any]]:
@@ -733,6 +769,7 @@ class RecommendChain(ChainBase, metaclass=Singleton):
         )
         return self._serialize_medias(medias)
 
+    @_music_recommendation
     @log_execution_time(logger=logger)
     @_cached_recommendation(ttl=recommend_ttl, region=recommend_cache_region)
     async def async_music_douban(

@@ -83,7 +83,7 @@ def test_updates_freeze_rules_and_history_keeps_original_identity(db):
     repository.stage_update(subscribe.id, SubscriptionPatch({"last_update": "2026-10-12"}))
     assert not db.session.execute(select(SubscribeActivity).where(SubscribeActivity.activity_key == subscribe.activity_key)).scalars().all()
     snapshot = repository.stage_update(subscribe.id, SubscriptionPatch({"resolution": "2160p"}))
-    repository.stage_history(SubscriptionHistoryPatch.from_subscription(snapshot.to_dict()))
+    repository.stage_history(subscribe.id, SubscriptionHistoryPatch.from_subscription(snapshot.to_dict()))
     repository.stage_delete_sync(subscribe.id)
     db.session.commit()
     history = db.session.execute(select(SubscribeHistory).where(SubscribeHistory.activity_key == snapshot.activity_key)).scalar_one()
@@ -381,7 +381,7 @@ def test_refresh_failure_is_visible_without_claiming_a_match(monkeypatch):
         replace(_snapshot(), id=2, state="S", type="电视剧"),
         replace(_snapshot(), id=3, state="R", type="电影"),
     ])
-    owner.get_subscribed_sites = lambda _type: [1]
+    owner.get_subscribed_sites = lambda _type, **_kwargs: [1]
     owner.has_music_subscribe = lambda _type: False
 
     def fail_refresh(*_args, **_kwargs):
@@ -390,7 +390,7 @@ def test_refresh_failure_is_visible_without_claiming_a_match(monkeypatch):
         """
         raise RuntimeError("offline source failed")
 
-    monkeypatch.setattr("app.chain.subscribe.refresh.TorrentsChain", lambda: SimpleNamespace(refresh=fail_refresh))
+    monkeypatch.setattr("app.chain.subscribe.refresh.TorrentsChain", lambda: SimpleNamespace(refresh_for_match=fail_refresh))
     with pytest.raises(RuntimeError, match="offline source"):
         owner.refresh(mtype="电视剧", source="manual")
     assert len(saved) == 2 and saved[-1].source == "manual"

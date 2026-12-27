@@ -3,14 +3,16 @@
 """
 
 import asyncio
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from app.api.endpoints import douban, media, mediaserver, subscribe, tmdb, transfer
+from app.api.endpoints import douban, media, mediaserver, search, site, subscribe, tmdb, transfer
+from app.runtime.config import settings
 from app.schemas.file import FileItem
 from app.schemas.subscribe import Subscribe
 from app.schemas.transfer import ManualTransferItem
@@ -180,8 +182,57 @@ def test_popular_subscriptions_validates_year_in_http_response(monkeypatch, year
     assert payload["data"][0]["year"] == expected
 
 
+@pytest.mark.parametrize("route,method,poster_field,backdrop_field", [
+    ("popular", "async_get_subscribe_statistic", "poster_path", "backdrop_path"),
+    ("shares", "async_get_subscribe_shares", "poster", "backdrop"),
+])
+@pytest.mark.parametrize("host", ["image.tmdb.org", "images.tmdb.org"])
+def test_shared_subscriptions_localize_images_without_mutating_upstream_cache(
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+    method: str,
+    poster_field: str,
+    backdrop_field: str,
+    host: str,
+) -> None:
+    """
+    热门与分享订阅的 HTTP 响应应用当前图片域名，且不改写共享接口缓存。
+    """
+    records = [{
+        "name": "测试电影", "type": "电影", "count": 3,
+        "poster": f"https://{host}/t/p/w500/poster.jpg?lang=zh%2DCN",
+        "backdrop": f"https://{host}/t/p/original/backdrop.jpg#preview",
+    }, {
+        "name": "其他来源", "type": "电影", "count": 1,
+        "poster": "https://img.doubanio.com/view/photo.jpg",
+        "backdrop": None,
+    }]
+    original = deepcopy(records)
+    monkeypatch.setattr(subscribe.MoviePilotServerHelper, method, AsyncMock(return_value=records))
+    app = FastAPI()
+    app.dependency_overrides[subscribe.verify_token] = lambda: None
+    app.include_router(subscribe.router, prefix="/api/v1/subscribe")
+
+    with TestClient(app) as client:
+        for domain in ("image.tmdb.org", "tmdb.example:8443", "new-tmdb.example"):
+            monkeypatch.setattr(settings, "TMDB_IMAGE_DOMAIN", domain)
+            response = client.get(f"/api/v1/subscribe/{route}", params={"stype": "电影"})
+
+            assert response.status_code == 200
+            payload = response.json()
+            assert payload["success"] is True
+            items = payload["data"]
+            assert items[0][poster_field] == f"https://{domain}/t/p/w500/poster.jpg?lang=zh%2DCN"
+            assert items[0][backdrop_field] == f"https://{domain}/t/p/original/backdrop.jpg#preview"
+            assert items[1][poster_field] == records[1]["poster"]
+            assert items[1][backdrop_field] is None
+            assert records == original
+
+
 def test_share_subscribe_rejects_incomplete_payload() -> None:
-    """分享订阅缺少必要字段时应直接返回参数错误。"""
+    """
+    分享订阅缺少必要字段时应直接返回参数错误。
+    """
     from app.api.endpoints.subscribe import subscribe_share
     from app.schemas.subscribe import SubscribeShare
 
@@ -256,3 +307,94 @@ def test_manual_transfer_rejects_invalid_type_before_execution(monkeypatch) -> N
     assert result.success is False
     assert result.message == "不支持的媒体类型：unsupported"
     chain_factory.assert_not_called()
+
+
+@pytest.mark.parametrize("endpoint,operation", [
+    ("tmdb_similar", "similar"),
+    ("tmdb_recommend", "recommend"),
+    ("tmdb_credits", "credits"),
+])
+def test_tmdb_endpoints_reject_invalid_type_name(monkeypatch, endpoint, operation) -> None:
+    """
+    非法 type_name 应返回 400 参数错误，而不是触发未捕获的 ValueError。
+    """
+    chain = SimpleNamespace(**{
+        f"async_movie_{operation}": AsyncMock(return_value=[]),
+        f"async_tv_{operation}": AsyncMock(return_value=[]),
+    })
+    monkeypatch.setattr(tmdb, "TmdbChain", lambda: chain)
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(getattr(tmdb, endpoint)(tmdbid=123, type_name="unsupported"))
+
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.parametrize("endpoint,operation", [
+    ("douban_credits", "credits"),
+    ("douban_recommend", "recommend"),
+    ("douban_interests", "interests"),
+    ("douban_reviews", "reviews"),
+])
+def test_douban_endpoints_reject_invalid_type_name(monkeypatch, endpoint, operation) -> None:
+    """
+    豆瓣关联内容端点对非法 type_name 应返回 400 而非 500。
+    """
+    chain = SimpleNamespace(**{
+        f"async_movie_{operation}": AsyncMock(return_value=[]),
+        f"async_tv_{operation}": AsyncMock(return_value=[]),
+    })
+    monkeypatch.setattr(douban, "DoubanChain", lambda: chain)
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(getattr(douban, endpoint)(doubanid="123", type_name="unsupported"))
+
+    assert exc_info.value.status_code == 400
+
+
+def test_media_detail_rejects_invalid_type_name(monkeypatch) -> None:
+    """
+    详情入口对非法 type_name 应返回 400，且不进入识别链。
+    """
+    recognize = AsyncMock(return_value=None)
+    monkeypatch.setattr(media, "MediaChain", lambda: SimpleNamespace(
+        async_recognize_media=recognize,
+    ))
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(media.detail(
+            media_id="123", media_source=MediaSource.TMDB, type_name="unsupported",
+        ))
+
+    assert exc_info.value.status_code == 400
+    recognize.assert_not_called()
+
+
+def test_search_parse_media_type_rejects_invalid() -> None:
+    """
+    搜索端点共享的媒体类型解析对非法取值应返回 400。
+    """
+    assert search._parse_media_type(None) is None
+    assert search._parse_media_type("") is None
+
+    with pytest.raises(HTTPException) as exc_info:
+        search._parse_media_type("unsupported")
+
+    assert exc_info.value.status_code == 400
+
+
+def test_site_resource_rejects_invalid_mtype() -> None:
+    """
+    站点资源浏览对非法 mtype 应返回 400，而不是在链调用处抛 ValueError。
+    """
+    query = SimpleNamespace(get=AsyncMock(return_value=SimpleNamespace(domain="example.com")))
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(site.site_resource(
+            site_id=1,
+            mtype="unsupported",
+            query=query,
+            _=SimpleNamespace(is_superuser=True),
+        ))
+
+    assert exc_info.value.status_code == 400

@@ -16,7 +16,7 @@ from app.agent.tools.impl.ask_user_choice import (
     UserChoiceOptionInput,
 )
 from app.agent.tools.impl.send_message import SendMessageTool
-from app.application.messaging.interaction import InteractionContext
+from app.application.messaging.interaction import InteractionContext, interaction_key
 from app.application.messaging.interaction.agent import (
     AgentInteractionOption,
     agent_interaction_manager,
@@ -24,6 +24,7 @@ from app.application.messaging.interaction.agent import (
 from app.chain.message import MessageChain
 from app.runtime.config import settings
 from app.runtime.loop import main_loop_registry
+from app.schemas.system import NotificationConf
 from app.schemas.types import NotificationChannel
 
 
@@ -156,7 +157,10 @@ def test_choice_tool_sends_buttons_and_registers_pending_request() -> None:
 
     callback_data = notification.buttons[0][0]["callback_data"]
     _, _, request_id, option_index = callback_data.split(":")
-    resolved = agent_interaction_manager.resolve(request_id, int(option_index), "10001")
+    resolved = agent_interaction_manager.resolve(
+        request_id, int(option_index), "10001",
+        address=interaction_key("10001", NotificationChannel.Telegram, "telegram-test"),
+    )
     assert resolved is not None
     _, option = resolved
     assert option.value == "继续下载"
@@ -214,6 +218,7 @@ def test_agent_interaction_callback_routes_selected_value_back_to_agent() -> Non
         source="telegram-test",
         username="tester",
         title="需要你的选择",
+        address=interaction_key("10001", NotificationChannel.Telegram, "telegram-test", "456"),
         prompt="请选择",
         options=[
             AgentInteractionOption(label="电影", value="我选择电影"),
@@ -228,6 +233,7 @@ def test_agent_interaction_callback_routes_selected_value_back_to_agent() -> Non
         patch.object(chain.messagehelper, "put") as message_put,
         patch.object(chain.messageoper, "add") as message_add,
         patch.object(chain, "edit_message", return_value=True) as edit_message,
+        patch.object(chain, "_agent_chat_allowed", return_value=True),
         patch("app.chain.message.get_running_agent_manager") as get_running_manager,
         patch(
             "app.chain.message.asyncio.run_coroutine_threadsafe",
@@ -273,6 +279,7 @@ def test_legacy_agent_choice_callback_still_supported() -> None:
     旧版选择按钮回调仍按兼容路径处理。
     """
     chain = MessageChain()
+    chain.runtime_config = replace(chain.runtime_config, ai_agent_enable=True)
     request = agent_interaction_manager.create_request(
         session_id="session-choice",
         user_id="10001",
@@ -285,6 +292,7 @@ def test_legacy_agent_choice_callback_still_supported() -> None:
     )
 
     with (
+        patch.object(chain, "_agent_chat_allowed", return_value=True),
         patch.object(chain, "_handle_ai_message") as handle_ai_message,
         patch.object(chain.messagehelper, "put"),
         patch.object(chain.messageoper, "add"),
@@ -310,11 +318,18 @@ def test_secret_confirmation_preempts_plugin_interaction_on_message_channels() -
 
     try:
         for channel in (NotificationChannel.Telegram, NotificationChannel.Feishu):
-            key = chain._session_user_key("10001", channel, f"{channel.value}-test")
+            key = chain._session_user_key("10001", channel, f"{channel.value}-test", "chat-1")
             MessageChain._user_sessions[key] = ("session-secret", datetime.now())
             manager = Mock()
             manager.matches_secret_confirmation.return_value = True
             with (
+                patch(
+                    "app.chain.message.ChannelAuthorizationService.notification",
+                    return_value=NotificationConf(
+                        name=f"{channel.value}-test",
+                        type=channel.name.lower(),
+                    ),
+                ),
                 patch(
                     "app.chain.message.get_running_agent_manager",
                     return_value=manager,

@@ -160,6 +160,8 @@ class RefreshMediaItem(BaseModel):
     year: Optional[Union[str, int]] = Field(default=None, description="年份")
     type: Optional[MediaType] = Field(default=None, description="类型")
     category: Optional[str] = Field(default=None, description="类别")
+    season: Optional[int] = Field(default=None, description="季编号")
+    episode: Optional[int] = Field(default=None, description="集编号")
     target_path: Optional[Path] = Field(default=None, description="目录")
 
 
@@ -171,6 +173,25 @@ class MediaServerPlayedRequest(BaseModel):
     server: str = Field(..., min_length=1, description="目标媒体服务器配置名")
     item_id: str = Field(..., pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$", description="Emby/Jellyfin/Plex 媒体条目标识，只接受字母、数字、下划线和连字符")
     played: bool = Field(..., strict=True, description="True 标记已播放，False 取消已播放")
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class MediaServerFavoriteRequest(BaseModel):
+    """
+    设置当前 MoviePilot 用户对媒体服务器条目的收藏状态（存储于独立收藏表）。
+    """
+
+    server: str = Field(..., min_length=1, max_length=120, description="目标媒体服务器配置名")
+    item_id: str = Field(..., min_length=1, max_length=200, description="媒体服务器条目标识")
+    favorite: bool = Field(..., strict=True, description="True 标记收藏，False 取消收藏")
+    server_type: Optional[str] = Field(default=None, max_length=40, description="媒体服务器类型标识")
+    item_type: Optional[str] = Field(default=None, max_length=40, description="条目维度：Movie、Series、Season、Episode 等")
+    media_type: Optional[str] = Field(default=None, max_length=40, description="统一业务媒体类型：电影、电视剧、音乐")
+    title: Optional[str] = Field(default=None, max_length=500, description="条目标题快照")
+    year: Optional[str] = Field(default=None, max_length=16, description="发行或首播年份快照")
+    link: Optional[str] = Field(default=None, max_length=1024, description="可选外部跳转地址快照")
+    use_cookies: Optional[bool] = Field(default=None, description="图片代理访问是否需要携带服务端 Cookie")
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -298,21 +319,32 @@ class MediaServerChapter(BaseModel):
     start_ms: int = Field(ge=0, description="章节起点，单位为毫秒，从零开始")
     title: str = Field(default="", description="原始章节标题；为空时由客户端显示章节序号")
     image_url: Optional[str] = Field(default=None, description="可选的安全章节缩略图地址；当前未提供时为 None")
+    image_index: Optional[int] = Field(
+        default=None,
+        exclude=True,
+        description="上游章节图片索引，仅用于服务端构造代理地址，不对外输出",
+    )
 
     @classmethod
     def from_entries(
-        cls, entries: list[tuple[Any, Any]], *, units_per_ms: int = 1, duration_ms: Optional[int] = None
+        cls,
+        entries: list[tuple[Any, ...]],
+        *,
+        units_per_ms: int = 1,
+        duration_ms: Optional[int] = None,
     ) -> list["MediaServerChapter"]:
         """
         规范化上游章节，丢弃无效时间和片尾之外的记录，排序并合并相同起点。
 
-        :param entries: 上游章节时间和原始标题对，不修改输入
+        :param entries: 上游章节时间和原始标题对，可附加第三个元素表示章节图片索引
         :param units_per_ms: 每毫秒对应的上游时间单位数，Emby ticks 使用 10000
         :param duration_ms: 当前版本时长；未知时不裁剪结束边界
         :return: 起点严格递增的章节列表，不凭空生成片头章节
         """
         chapters: dict[int, MediaServerChapter] = {}
-        for raw_start, raw_title in entries:
+        for entry in entries:
+            raw_start, raw_title = entry[0], entry[1]
+            raw_image_index = entry[2] if len(entry) > 2 else None
             if isinstance(raw_start, bool) or not isinstance(raw_start, (int, float)):
                 continue
             if (isinstance(raw_start, float) and not _isfinite(raw_start)) or raw_start < 0:
@@ -321,8 +353,13 @@ class MediaServerChapter(BaseModel):
             if duration_ms and start_ms >= duration_ms:
                 continue
             title = raw_title if isinstance(raw_title, str) else ""
+            image_index = (
+                int(raw_image_index)
+                if isinstance(raw_image_index, int) and not isinstance(raw_image_index, bool) and raw_image_index >= 0
+                else None
+            )
             if start_ms not in chapters or (title and not chapters[start_ms].title):
-                chapters[start_ms] = cls(start_ms=start_ms, title=title)
+                chapters[start_ms] = cls(start_ms=start_ms, title=title, image_index=image_index)
         return [chapters[start] for start in sorted(chapters)]
 
 
@@ -410,6 +447,19 @@ class MediaServerMediaSource(BaseModel):
     chapters: List[MediaServerChapter] = Field(default_factory=list, description="该播放版本单独提供的章节；未提供时为空列表")
 
 
+class MediaServerPartItem(BaseModel):
+    """
+    分卷作品中可独立播放的一段，使用自己的条目标识读取流、轨道和播放进度。
+    """
+
+    item_id: str = Field(description="该分段自身的媒体服务器条目标识")
+    index: int = Field(ge=1, description="从 1 开始的播放顺序，首段为 1")
+    name: Optional[str] = Field(default=None, description="服务端提供的分段名称")
+    duration_ms: Optional[int] = Field(default=None, description="该分段时长（毫秒）；未提供时为 None")
+    path: Optional[str] = Field(default=None, description="服务端提供的分段文件路径；含服务端密钥或内嵌账号密码的远端地址不返回")
+    media_source_id: Optional[str] = Field(default=None, description="该分段自身的默认媒体源标识；未提供时由播放接口选择")
+
+
 class MediaServerPerson(BaseModel):
     """
     媒体服务器条目关联的演职员信息。
@@ -485,6 +535,59 @@ class MediaServerBrowsePage(BaseModel):
     start_index: int = Field(default=0, description="当前页零基起始偏移")
     limit: int = Field(default=30, description="当前页请求上限")
     has_more: bool = Field(default=False, description="是否存在下一页数据")
+    next_start_index: Optional[int] = Field(default=None, description="下一页原始偏移")
+
+
+class MediaServerBrowseIndexQuery(BaseModel):
+    """
+    名称索引与海报分页共用的媒体库查询条件。
+
+    :ivar server: 媒体服务器配置名称
+    :ivar library_id: 可选媒体库标识
+    :ivar item_type: 可选条目类型过滤
+    :ivar genre: 可选风格过滤
+    :ivar year: 可选年份过滤
+    :ivar played_filter: 可选观看状态过滤
+    :ivar keyword: 可选库内搜索词
+    :ivar sort_order: 名称排序方向
+    :ivar refresh: 重新计算可能已过期的位置
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    server: str = Field(description="媒体服务器配置名称")
+    library_id: Optional[str] = Field(default=None, description="媒体库标识")
+    item_type: Optional[str] = Field(default=None, description="条目类型过滤")
+    genre: Optional[str] = Field(default=None, description="风格过滤")
+    year: Optional[int] = Field(default=None, description="年份过滤")
+    played_filter: Optional[str] = Field(default=None, description="已看或未看过滤")
+    keyword: Optional[str] = Field(default=None, description="库内搜索词")
+    sort_order: Literal["asc", "desc"] = Field(default="asc", description="名称排序方向")
+    refresh: bool = Field(default=False, description="重新计算索引位置", exclude=True)
+
+
+class MediaServerBrowseIndexEntry(BaseModel):
+    """
+    一个索引字母在名称排序结果中的首个条目。
+
+    :ivar letter: 拼音或拉丁文字首字母，数字及其他归入 #
+    :ivar offset: 与海报分页一致的零基位置
+    :ivar item_id: 跳转时用于复核位置的媒体条目标识
+    """
+
+    letter: str = Field(description="拼音或拉丁文字首字母，数字及其他归入 #")
+    offset: int = Field(ge=0, description="与海报分页一致的零基位置")
+    item_id: str = Field(description="跳转目标的条目标识")
+
+
+class MediaServerBrowseIndex(BaseModel):
+    """
+    当前媒体库整组查询结果中的可跳转索引。
+
+    :ivar entries: 按 #、A–Z 排列，每个分组最多保存一个位置
+    """
+
+    entries: list[MediaServerBrowseIndexEntry] = Field(default_factory=list, description="可跳转的索引字母")
 
 
 class MediaServerFilterOptions(BaseModel):
@@ -519,10 +622,16 @@ class MediaServerItemDetail(MediaServerBrowseItem):
     season_count: Optional[int] = Field(default=None, description="剧集总季数")
     episode_count: Optional[int] = Field(default=None, description="剧集或当前季总集数")
     media_sources: List[MediaServerMediaSource] = Field(default_factory=list, description="可播放的多版本及音轨字幕轨道列表")
+    part_count: Optional[int] = Field(default=None, ge=1, description="服务端报告的当前条目总分卷数，包含首段；未提供或无效时为 None")
+    parts: List[MediaServerPartItem] = Field(
+        default_factory=list,
+        description="当前条目的完整分卷队列，含首段并按服务端顺序排列；单文件或分卷查询不可用时为空",
+    )
     chapters: List[MediaServerChapter] = Field(default_factory=list, description="条目默认播放版本的章节，按起点升序排列")
     ratings: List[MediaServerRatingItem] = Field(default_factory=list, description="媒体服务器返回的多来源评分列表")
     play_url: Optional[str] = Field(default=None, description="媒体服务器网页跳转地址")
     can_play: bool = Field(default=False, description="当前条目是否支持直接发起播放")
+    favorite: Optional[bool] = Field(default=None, description="当前 MoviePilot 用户是否已收藏该条目")
 
 
 class MediaServerProgressReportRequest(BaseModel):

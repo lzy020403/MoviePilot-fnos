@@ -107,6 +107,18 @@ class FakeCleanupRepository:
         """
         return self._delete("subscribehistory")
 
+    def delete_subscribe_activity_orphans(self, db, limit: int) -> int:
+        """
+        模拟无归属订阅活动删除。
+        """
+        return self._delete("subscribeactivity_orphans")
+
+    def delete_subscribe_activity(self, db, cutoff: str, limit: int, *, empty: bool) -> int:
+        """
+        记录两类订阅轮次的保留期清理调用。
+        """
+        return self._delete("subscribeactivity_empty" if empty else "subscribeactivity_terminal")
+
     def delete_agent_chats(self, db, cutoff: str, limit: int) -> int:
         """
         模拟 Agent 会话删除。
@@ -124,6 +136,18 @@ class FakeCleanupRepository:
         模拟 Agent 运行历史删除。
         """
         return self._delete("agenttaskrun")
+
+    def delete_subscription_search_tasks(self, db, cutoff: str, limit: int) -> int:
+        """
+        模拟过期订阅搜索子任务删除。
+        """
+        return self._delete("subscriptionsearchtask")
+
+    def delete_subscription_search_batches(self, db, cutoff: str, limit: int) -> int:
+        """
+        模拟过期订阅搜索批次删除。
+        """
+        return self._delete("subscriptionsearchbatch")
 
     def delete_outbox_completed(self, db, cutoff: str, limit: int) -> int:
         """
@@ -150,6 +174,8 @@ def _policy(**overrides) -> CleanupPolicy:
         "transfer_history_days": 1,
         "download_failure_days": 1,
         "subscribe_history_days": 1,
+        "subscribe_activity_empty_days": 14,
+        "subscribe_activity_days": 90,
         "agent_chat_days": 1,
         "agent_task_run_days": 1,
         "outbox_completed_days": 1,
@@ -189,9 +215,14 @@ def test_cleanup_service_owns_batching_report_and_progress() -> None:
         "transferhistory",
         "downloadfailure",
         "subscribehistory",
+        "subscribeactivity_orphans",
+        "subscribeactivity_empty",
+        "subscribeactivity_terminal",
         "agentchat",
         "agentinvocation",
         "agenttaskrun",
+        "subscriptionsearchtask",
+        "subscriptionsearchbatch",
         "outbox_completed",
         "outbox_dead",
     ]

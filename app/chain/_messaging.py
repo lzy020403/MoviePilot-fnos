@@ -7,13 +7,21 @@ eventmanager、messageoper、messagequeue 等协作对象。
 """
 import copy
 from collections.abc import Generator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Callable, ClassVar, Dict, List, Optional, Union, cast
 
-from app.application.messaging.message import MessageTemplateHelper
-from app.application.notification import get_notification_switch
-from app.application.security.user import ChainUserRepository
+from app.application.messaging.delivery import (
+    collect_notification_preflight,
+    managed_notification_dispatch,
+    notification_preflight_required,
+    prepare_notification_messages,
+    publish_notification_progress,
+)
+from app.application.messaging.message import MessageTemplateHelper, apply_message_reply
+from app.application.messaging.template.context import NotificationFacts, format_notification_time
+from app.application.notification import get_notification_missing_user_policy, get_notification_switch
+from app.application.security.user import ChainUserRepository, OwnerNotificationSettings
 from app.chain._contracts import ChainRuntimeMixinHost
 from app.domain.context import Context, MediaInfo, MusicInfo, TorrentInfo
 from app.domain.meta.metabase import MetaBase
@@ -26,6 +34,12 @@ from app.schemas.transfer import TransferInfo
 from app.schemas.types import EventType, NotificationChannel
 
 
+class _IncompleteNotificationDelivery(RuntimeError):
+    """
+    本路由仍有未确认的投递分段。
+    """
+
+
 @dataclass(frozen=True, slots=True)
 class _NotificationRouteLookup:
     """
@@ -33,10 +47,15 @@ class _NotificationRouteLookup:
 
     :param username: 需要查询个人通知设置的 MoviePilot 用户名；None 表示查询所有启用账号
     :param log_message: 执行本次路由查询前记录的中文诊断说明
+    :param owner_identity: 已确认的稳定业务归属，为空时使用用户名兼容读取
     """
 
     username: Optional[str]
     log_message: str
+    owner_identity: str | None = None
+
+
+_NotificationLookupResult = Union[Mapping[str, object], OwnerNotificationSettings, None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,24 +115,91 @@ def _notification_broadcast_message(
     return routed
 
 
+def _notification_lookup_targets(result: _NotificationLookupResult) -> Optional[Mapping[str, object]]:
+    """
+    取出按用户名或按所有用户查询的通知地址。
+
+    :param result: 通知地址、归属快照或空查询结果
+    :return: 路由查询直接返回的通知目标；其他结果为空
+    """
+    return result if isinstance(result, Mapping) else None
+
+
+def _notification_personal_route(
+    message: Message, superuser: str, admin_sent: bool, missing_user: str, owner: OwnerNotificationSettings | None,
+) -> Generator[_NotificationRouteStep, _NotificationLookupResult, bool | None]:
+    """
+    处理个人路由。已确认的订阅归属失效时直接跳过个人通知。
+
+    :param message: 本次路由专用的消息副本，在此设置通知目标
+    :param superuser: 配置中的管理员用户名
+    :param admin_sent: 之前的路由是否已安排管理员投递
+    :param missing_user: 旧操作用户缺失时的通知策略
+    :param owner: 按稳定订阅归属读取的当前账号快照
+    :return: 更新后的管理员投递状态；跳过本路由时为 None
+    """
+    if message.subscription_owner_identity is not None:
+        if owner is None or not owner.targets:
+            return None
+        message.targets = dict(owner.targets)
+        message.set_notification_route_scope("user")
+        return admin_sent
+
+    username = cast(Optional[str], message.username)
+    if username:
+        settings = _notification_lookup_targets((yield _NotificationRouteLookup(
+            username=username, log_message=f"{message.mtype} 的消息已设置发送给用户 {username}",
+        )))
+        if settings is not None:
+            if not any(str(value or "").strip() for value in settings.values()):
+                yield _NotificationRouteLog(message=f"用户 {username} 未绑定通知渠道，消息不会发送")
+                return None
+            message.targets = dict(settings)
+            identity = settings.get("webpush")
+            if isinstance(identity, str) and identity:
+                message.set_notification_owner_identity(identity)
+            message.set_notification_route_scope("user")
+            return admin_sent or username == superuser
+
+    if missing_user == "skip":
+        yield _NotificationRouteLog(message="通知没有可用的操作用户，已按策略跳过个人通知")
+        return None
+    if admin_sent:
+        detail = f"用户 {username} 不存在，消息无法发送到对应用户" if username else "消息未关联用户，且管理员已收到消息"
+        yield _NotificationRouteLog(message=detail)
+        return None
+    detail = f"用户 {username} 不存在，消息将发送给管理员" if username else "消息未关联用户，消息将发送给管理员"
+    settings = _notification_lookup_targets((yield _NotificationRouteLookup(username=superuser, log_message=detail)))
+    message.targets = dict(settings) if settings is not None else None
+    message.set_notification_route_scope("admin")
+    return True
+
+
 def _notification_route_steps(
     message: Message,
     *,
     action: Optional[str],
     superuser: str,
+    missing_user: str = "admin",
 ) -> Generator[
     _NotificationRouteStep,
-    Optional[Mapping[str, object]],
+    _NotificationLookupResult,
     None,
 ]:
     """
     生成同步和异步通知共用的路由状态转换。
 
     生成器只表达用户设置查询、日志和投递决策，调用方分别执行真实同步或
-    异步 I/O，避免两套外壳各自维护管理员回退和原消息投递规则。没有可用的
+    异步 I/O，避免两套外壳各自维护管理员回退和原消息投递规则。
     用户范围必须携带用户个人渠道目标；管理员范围允许在个人设置为空时由
     各渠道使用自身配置的默认目标。所有用户范围为逐账号渠道补充启用账号身份，
     其他渠道保持原有默认投递，不把缺少目标当作无条件广播。
+
+    :param message: 路由前的原始通知
+    :param action: 配置中的投递范围，None 表示直接投递
+    :param superuser: 配置中的管理员用户名
+    :param missing_user: 旧操作用户缺失时的通知策略
+    :yields: 查询、日志或投递决策
     """
     admin_sent = False
     delivered_targets: list[Mapping[str, object]] = []
@@ -124,71 +210,47 @@ def _notification_route_steps(
             route_action.strip() or "admin"
             for route_action in action.split(",")
         )
+        if "all" in route_actions:
+            route_actions = route_actions[:route_actions.index("all") + 1]
+    owner = None
+    if message.subscription_owner_identity and "user" in route_actions:
+        resolved = yield _NotificationRouteLookup(
+            username=None, log_message="按订阅归属读取用户通知地址", owner_identity=message.subscription_owner_identity,
+        )
+        if isinstance(resolved, OwnerNotificationSettings):
+            owner = resolved
+    # 同一账号同时命中两个范围时，使用一次管理员投递保留渠道的默认目标。
+    admin_owner = owner if owner is not None and owner.username == superuser and "admin" in route_actions else None
+    settings: Mapping[str, object] | None
     for route_action in route_actions:
+        if admin_owner is not None and route_action == "user":
+            route_action = "admin"
+        if route_action == "admin" and admin_sent:
+            continue
         routed_message = copy.deepcopy(message)
-        if route_action == "admin" and not admin_sent:
-            settings = yield _NotificationRouteLookup(
-                username=superuser,
-                log_message=f"{routed_message.mtype} 的消息已设置发送给管理员",
-            )
+        if route_action == "admin":
+            if admin_owner is not None:
+                settings = admin_owner.targets
+            else:
+                settings = _notification_lookup_targets((yield _NotificationRouteLookup(
+                    username=superuser,
+                    log_message=f"{routed_message.mtype} 的消息已设置发送给管理员",
+                )))
             admin_sent = True
             routed_message.targets = dict(settings) if settings is not None else None
-            routed_message.set_notification_route_scope("admin")
+            routed_message.set_notification_route_scope("admin", include_user=admin_owner is not None)
         elif route_action == "user":
-            if not routed_message.username:
-                if admin_sent:
-                    yield _NotificationRouteLog(
-                        message="消息未关联用户，且管理员已收到消息"
-                    )
-                    continue
-                settings = yield _NotificationRouteLookup(
-                    username=superuser,
-                    log_message="消息未关联用户，消息将发送给管理员",
-                )
-                admin_sent = True
-                routed_message.targets = dict(settings) if settings is not None else None
-                routed_message.set_notification_route_scope("admin")
-            else:
-                username = cast(str, routed_message.username)
-                settings = yield _NotificationRouteLookup(
-                    username=username,
-                    log_message=(
-                        f"{routed_message.mtype} 的消息已设置发送给用户 {username}"
-                    ),
-                )
-                if settings is None:
-                    if not admin_sent:
-                        settings = yield _NotificationRouteLookup(
-                            username=superuser,
-                            log_message=(
-                                f"用户 {username} 不存在，消息将发送给管理员"
-                            ),
-                        )
-                        admin_sent = True
-                        routed_message.targets = (
-                            dict(settings) if settings is not None else None
-                        )
-                        routed_message.set_notification_route_scope("admin")
-                    else:
-                        yield _NotificationRouteLog(
-                            message=f"用户 {username} 不存在，消息无法发送到对应用户"
-                        )
-                        continue
-                else:
-                    if not any(str(value or "").strip() for value in settings.values()):
-                        yield _NotificationRouteLog(
-                            message=f"用户 {username} 未绑定通知渠道，消息不会发送"
-                        )
-                        continue
-                    routed_message.targets = dict(settings)
-                    routed_message.set_notification_route_scope("user")
-                    if username == superuser:
-                        admin_sent = True
+            resolved_admin = yield from _notification_personal_route(
+                routed_message, superuser, admin_sent, missing_user, owner,
+            )
+            if resolved_admin is None:
+                continue
+            admin_sent = resolved_admin
         elif route_action == "all":
-            broadcast_targets = yield _NotificationRouteLookup(
+            broadcast_targets = _notification_lookup_targets((yield _NotificationRouteLookup(
                 username=None,
                 log_message=f"{routed_message.mtype} 的消息已设置发送给所有用户",
-            )
+            )))
             message = _notification_broadcast_message(
                 message,
                 cast(Mapping[str, tuple[str, ...]], broadcast_targets or {}),
@@ -202,10 +264,10 @@ def _notification_route_steps(
             )
             if admin_sent:
                 continue
-            settings = yield _NotificationRouteLookup(
+            settings = _notification_lookup_targets((yield _NotificationRouteLookup(
                 username=superuser,
                 log_message="通知路由无效，消息将发送给管理员",
-            )
+            )))
             admin_sent = True
             routed_message.targets = dict(settings) if settings is not None else None
             routed_message.set_notification_route_scope("admin")
@@ -230,20 +292,32 @@ def _render_notification_message(
     torrentinfo: Optional[TorrentInfo],
     transferinfo: Optional[TransferInfo],
     kwargs: dict[str, Any],
+    season_actors: Optional[list[dict[str, Any]]] = None,
 ) -> Optional[Message]:
     """
     使用同步和异步入口共用的上下文规范化并渲染通知。
     """
-    kwargs.setdefault("current_time", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     if message is None:
         return None
+    if "current_time" not in kwargs:
+        kwargs["current_time"] = format_notification_time(datetime.now())
+    # 只有宿主的类型化参数离开投递字典，插件同名展示变量仍原样传递。
+    facts = kwargs.pop("_notification_facts") if isinstance(kwargs.get("_notification_facts"), NotificationFacts) else None
+    # SDK 校验过的插件模板变量只参与渲染，不随消息进入发送队列。
+    template_vars = kwargs.pop("_plugin_template_vars", None) or {}
+    if season_actors:
+        facts = (
+            replace(facts, season_actors=season_actors)
+            if facts is not None
+            else NotificationFacts(season_actors=season_actors)
+        )
     return MessageTemplateHelper.render(
-        message=message,
+        message, facts,
         meta=meta,
         mediainfo=mediainfo,
         torrentinfo=torrentinfo,
         transferinfo=transferinfo,
-        **kwargs,
+        **{**kwargs, **template_vars},
     )
 
 
@@ -343,7 +417,7 @@ class MessageProcessingMixin:
         后台任务会复用内部占位用户ID作为会话身份，这里在真正发送前清空，
         让消息重新走默认通知路由或基于 targets 的目标解析。
         """
-        dispatch_message = copy.deepcopy(message)
+        dispatch_message = copy.deepcopy(apply_message_reply(message))
         dispatch_message.userid = normalize_internal_user_id(
             dispatch_message.userid
         )
@@ -394,6 +468,13 @@ class NotificationMixin:
         """
         strict_delivery = bool(kwargs.pop("_strict_delivery", False))
         strict_source = kwargs.pop("_strict_source", None)
+        season_actors = MessageTemplateHelper.resolve_season_actors(
+            self,
+            message,
+            meta=meta,
+            mediainfo=mediainfo,
+            kwargs=kwargs,
+        )
         message = _render_notification_message(
             message=message,
             meta=meta,
@@ -401,6 +482,7 @@ class NotificationMixin:
             torrentinfo=torrentinfo,
             transferinfo=transferinfo,
             kwargs=kwargs,
+            season_actors=season_actors,
         )
         if not message:
             logger.warning("消息为空，跳过发送")
@@ -442,16 +524,25 @@ class NotificationMixin:
         strict_delivery: bool,
         immediately: bool,
         kwargs: dict[str, object],
+        legacy_handlers: bool = True,
     ) -> None:
         """
         普通通知使用调度队列；durable 恢复同步执行并传播 能力提供方 错误。
         """
         if strict_delivery:
             host = cast(ChainRuntimeMixinHost, self)
-            host.run_module_strict(
-                "post_message",
-                message=message,
-            )
+            deliveries = message.collect_delivery_results()
+            try:
+                if legacy_handlers:
+                    result = host.run_module_strict("post_message", message=message)
+                else:
+                    result = host.deliver_host_notification(message)
+            finally:
+                publish_notification_progress(deliveries)
+            if message.private_delivery and result is not True:
+                raise RuntimeError("私聊投递没有提供方确认，未回退其他目标")
+            if any(item.status not in {"confirmed", "skipped"} for item in deliveries):
+                raise _IncompleteNotificationDelivery("部分通知投递尚未确认")
             return
         self.messagequeue.send_message(
             "post_message",
@@ -474,8 +565,12 @@ class NotificationMixin:
             message,
             action=_notification_route_action(message),
             superuser=self.runtime_config.superuser,
+            missing_user=get_notification_missing_user_policy(message.mtype),
         )
-        lookup_result: Optional[Mapping[str, object]] = None
+        lookup_result: _NotificationLookupResult = None
+        planned_steps: list[_NotificationRouteDelivery] | None = (
+            [] if strict_delivery and managed_notification_dispatch() else None
+        )
         try:
             step = next(steps)
         except StopIteration:
@@ -484,28 +579,80 @@ class NotificationMixin:
             lookup_result = None
             if isinstance(step, _NotificationRouteLookup):
                 logger.info(step.log_message)
-                lookup_result = (
-                    self.user_repository.get_notification_broadcast_targets()
-                    if step.username is None
-                    else self.user_repository.get_notification_settings(step.username)
-                )
+                if step.owner_identity:
+                    lookup_result = self.user_repository.get_owner_notification_settings(step.owner_identity)
+                else:
+                    lookup_result = (
+                        self.user_repository.get_notification_broadcast_targets()
+                        if step.username is None
+                        else self.user_repository.get_notification_settings(step.username)
+                    )
             elif isinstance(step, _NotificationRouteLog):
                 logger.info(step.message)
+            elif planned_steps is not None:
+                planned_steps.append(step)
             else:
-                self.eventmanager.send_event(
-                    etype=EventType.NoticeMessage,
-                    data=self._build_notice_message_data(step.message),
-                )
-                self._deliver_notification(
-                    step.message,
-                    strict_delivery=strict_delivery,
-                    immediately=step.immediately,
-                    kwargs=kwargs,
-                )
+                self._deliver_notification_step(step, strict_delivery=strict_delivery, kwargs=kwargs)
             try:
                 step = steps.send(lookup_result)
             except StopIteration:
-                return
+                break
+        if planned_steps is None:
+            return
+        planned_steps = self._prepare_notification_steps(message, planned_steps)
+        if notification_preflight_required():
+            host = cast(ChainRuntimeMixinHost, self)
+            with collect_notification_preflight():
+                for delivery in planned_steps:
+                    host.prepare_notification_parts(delivery.message.model_copy(deep=True))
+        failure = None
+        for delivery in planned_steps:
+            try:
+                self._deliver_notification_step(delivery, strict_delivery=True, kwargs=kwargs, legacy_handlers=False)
+            except _IncompleteNotificationDelivery as error:
+                failure = error
+        if failure is not None:
+            raise failure
+
+    def _prepare_notification_steps(
+        self, original: Message, steps: list[_NotificationRouteDelivery],
+    ) -> list[_NotificationRouteDelivery]:
+        """
+        在冻结宿主清单前执行一次通知事件及插件，重试恢复已保存的消息。
+        """
+        host = cast(ChainRuntimeMixinHost, self)
+
+        def prepare(message: Message) -> bool:
+            """
+            沿用通知事件先于插件的顺序，并判断插件是否接管当前路由。
+            """
+            self.eventmanager.send_event(etype=EventType.NoticeMessage, data=self._build_notice_message_data(message))
+            deliveries = message.collect_delivery_results()
+            continue_host = host.prepare_notification_plugins(message)
+            if not continue_host and any(item.status not in {"confirmed", "skipped"} for item in deliveries):
+                publish_notification_progress(deliveries)
+                raise _IncompleteNotificationDelivery("部分通知投递尚未确认")
+            return continue_host
+
+        messages = prepare_notification_messages(original, tuple(step.message for step in steps), prepare)
+        return [_NotificationRouteDelivery(message=message, immediately=True) for message in messages]
+
+    def _deliver_notification_step(
+        self, step: _NotificationRouteDelivery, *, strict_delivery: bool, kwargs: dict[str, object],
+        legacy_handlers: bool = True,
+    ) -> None:
+        """
+        执行一个路由的通知事件和实际投递。
+        """
+        if legacy_handlers:
+            self.eventmanager.send_event(
+                etype=EventType.NoticeMessage,
+                data=self._build_notice_message_data(step.message),
+            )
+        self._deliver_notification(
+            step.message, strict_delivery=strict_delivery, immediately=step.immediately, kwargs=kwargs,
+            legacy_handlers=legacy_handlers,
+        )
 
     async def async_post_message(
             self,
@@ -527,6 +674,13 @@ class NotificationMixin:
         :param kwargs:  其他参数(覆盖业务对象属性值)
         """
         strict_delivery = bool(kwargs.pop("_strict_delivery", False))
+        season_actors = await MessageTemplateHelper.async_resolve_season_actors(
+            self,
+            message,
+            meta=meta,
+            mediainfo=mediainfo,
+            kwargs=kwargs,
+        )
         message = _render_notification_message(
             message=message,
             meta=meta,
@@ -534,6 +688,7 @@ class NotificationMixin:
             torrentinfo=torrentinfo,
             transferinfo=transferinfo,
             kwargs=kwargs,
+            season_actors=season_actors,
         )
         if not message:
             logger.warning("消息为空，跳过发送")
@@ -561,8 +716,9 @@ class NotificationMixin:
             message,
             action=_notification_route_action(message),
             superuser=self.runtime_config.superuser,
+            missing_user=get_notification_missing_user_policy(message.mtype),
         )
-        lookup_result: Optional[Mapping[str, object]] = None
+        lookup_result: _NotificationLookupResult = None
         try:
             step = next(steps)
         except StopIteration:
@@ -571,11 +727,14 @@ class NotificationMixin:
             lookup_result = None
             if isinstance(step, _NotificationRouteLookup):
                 logger.info(step.log_message)
-                lookup_result = (
-                    await self.user_repository.async_get_notification_broadcast_targets()
-                    if step.username is None
-                    else await self.user_repository.async_get_notification_settings(step.username)
-                )
+                if step.owner_identity:
+                    lookup_result = await self.user_repository.async_get_owner_notification_settings(step.owner_identity)
+                else:
+                    lookup_result = (
+                        await self.user_repository.async_get_notification_broadcast_targets()
+                        if step.username is None
+                        else await self.user_repository.async_get_notification_settings(step.username)
+                    )
             elif isinstance(step, _NotificationRouteLog):
                 logger.info(step.message)
             else:

@@ -5,101 +5,171 @@
 网页用户实时权限由超级管理员标识与权限分类/功能开关共同决定。
 """
 
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any, Literal
 
-from app.schemas.types import NotificationChannel
+type AuthorizationScope = Literal["search", "subscribe", "download", "schedule", "agent_chat", "library"]
 
-# 类型、渠道、旧普通用户键、旧管理员键和升级时保留的主用户键。
-LEGACY_CHANNELS = {
-    "telegram": (NotificationChannel.Telegram.value, "TELEGRAM_USERS", "TELEGRAM_ADMINS", "TELEGRAM_CHAT_ID"),
-    "wechat": (NotificationChannel.Wechat.value, "", "WECHAT_ADMINS", "WECHAT_BOT_CHAT_ID"),
-    "wechatclawbot": (
-        NotificationChannel.WechatClawBot.value,
-        "",
-        "WECHATCLAWBOT_ADMINS",
-        "WECHATCLAWBOT_DEFAULT_TARGET",
-    ),
-    "feishu": (NotificationChannel.Feishu.value, "", "FEISHU_ADMINS", "FEISHU_OPEN_ID"),
-    "qqbot": (NotificationChannel.QQ.value, "", "QQBOT_ADMINS", "QQ_OPENID"),
-    "discord": (NotificationChannel.Discord.value, "", "DISCORD_ADMINS", ""),
-    "slack": (NotificationChannel.Slack.value, "", "SLACK_ADMINS", ""),
-    "vocechat": (NotificationChannel.VoceChat.value, "", "VOCECHAT_ADMINS", ""),
-    "synologychat": (NotificationChannel.SynologyChat.value, "", "SYNOLOGYCHAT_ADMINS", ""),
-}
-
-# 新成员默认拥有的业务能力；定时任务和管理员能力必须单独授予。
-DEFAULT_MEMBER_SCOPES = ("search", "subscribe", "download")
+# 新成员默认拥有的业务能力；助手对话、定时任务、媒体库查询和管理员能力必须单独授予。
+DEFAULT_MEMBER_SCOPES: tuple[AuthorizationScope, ...] = ("search", "subscribe", "download")
 # 授权系统接受的完整能力集合，管理员拥有全部能力。
-AUTHORIZATION_SCOPES = (*DEFAULT_MEMBER_SCOPES, "schedule")
-# 原账号绑定字段用于升级时找到原业务归属，不使用昵称推断账号。
-CHANNEL_BINDINGS = {
-    NotificationChannel.Telegram.value: ("telegram_userid",),
-    NotificationChannel.Wechat.value: ("wechat_userid",),
-    NotificationChannel.WechatClawBot.value: ("wechatclawbot_userid",),
-    NotificationChannel.Feishu.value: ("feishu_userid", "feishu_openid"),
-    NotificationChannel.QQ.value: ("qq_userid", "qq_openid"),
-    NotificationChannel.Discord.value: ("discord_userid",),
-    NotificationChannel.Slack.value: ("slack_userid",),
-    NotificationChannel.VoceChat.value: ("vocechat_userid",),
-    NotificationChannel.SynologyChat.value: ("synologychat_userid",),
-}
+AUTHORIZATION_SCOPES: tuple[AuthorizationScope, ...] = (*DEFAULT_MEMBER_SCOPES, "schedule", "agent_chat", "library")
 
-# 普通渠道成员仅开放明确审计过的数据归属操作，其余能力由管理员执行。
+
+def granted_channel_scopes(permissions: object) -> tuple[AuthorizationScope, ...]:
+    """
+    按宿主目录投影渠道主体明确获授的能力，旧快照缺少权限时不授予任何能力。
+
+    :param permissions: 实时渠道主体的权限映射
+    :return: 顺序稳定的渠道能力，可用于工具过滤和缓存签名
+    """
+    if not isinstance(permissions, Mapping):
+        return ()
+    return tuple(scope for scope in AUTHORIZATION_SCOPES if permissions.get(scope) is True)
+
+
+def normalize_authorization_scopes(scopes: Iterable[str]) -> tuple[AuthorizationScope, ...]:
+    """
+    规范化渠道能力，去重并按持久化约定排序。
+
+    :param scopes: 输入能力集合
+    :return: 授权系统接受的能力元组
+    """
+    normalized = set(scopes)
+    return tuple(sorted(scope for scope in AUTHORIZATION_SCOPES if scope in normalized))
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelActor:
+    """
+    平台已经解析的主体事实，不包含协议前缀或授权结论。
+
+    :param id: 规范主体标识，作用域由调用方连接身份空间限定
+    :param kind: 个人、群组或无法确认的主体类型
+    :param aliases: 平台能够证明属于同一主体的确定性历史标识
+    """
+
+    id: str
+    kind: str = "person"
+    aliases: tuple[str, ...] = ()
+
+
+def channel_actor_ids(actor: ChannelActor) -> tuple[str, ...]:
+    """
+    仅接受规范个人主体，并返回同一主体的去重查询标识。
+
+    :param actor: 由平台产生、尚未授予任何业务权限的身份事实
+    :return: 规范主体 ID 及已证明的别名
+    :raises ValueError: 主体不是个人，或者标识为空
+    """
+    if actor.kind != "person":
+        raise ValueError("群地址或未知主体不能作为个人渠道授权身份，请核对实际发送者")
+    values = tuple(dict.fromkeys(value.strip() for value in (actor.id, *actor.aliases)))
+    if not values or any(not value for value in values):
+        raise ValueError("缺少渠道发送者 ID")
+    return values
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelOperationGrant:
+    """
+    一个固定 Agent operation 的渠道能力声明。
+
+    ``public`` 表示无需渠道成员身份即可使用的已审计公共资料查询。
+    ``scope`` 表示批准成员需要拥有的独立渠道能力。两者不能同时存在。
+
+    :param scope: 已批准成员必须拥有的能力；公共查询不声明能力
+    :param public: 是否允许没有渠道成员身份的调用方进行公共资料查询
+    """
+
+    scope: AuthorizationScope | None = None
+    public: bool = False
+
+    def __post_init__(self) -> None:
+        """
+        校验公共渠道查询不会同时要求成员能力。
+
+        :raises ValueError: 同时声明公共查询和成员能力
+        """
+        if self.public and self.scope is not None:
+            raise ValueError("公共渠道 operation 不能同时要求成员能力")
+
+
+# 渠道 Agent operation 的唯一能力事实源。
+# 旧授权服务和 API 策略会从此表生成兼容投影，避免三处手工白名单继续漂移。
+CHANNEL_OPERATION_GRANTS = MappingProxyType({
+    "media.recognize": ChannelOperationGrant(scope="search"),
+    "search.torrents": ChannelOperationGrant(scope="search"),
+    "download.add": ChannelOperationGrant(scope="download"),
+    "download.artist_collection": ChannelOperationGrant(scope="download"),
+    "download.history.list": ChannelOperationGrant(scope="download"),
+    "download.tasks.active": ChannelOperationGrant(scope="download"),
+    "download.clients": ChannelOperationGrant(scope="download"),
+    "download.paths": ChannelOperationGrant(scope="download"),
+    "subscription.add": ChannelOperationGrant(scope="subscribe"),
+    "subscription.update": ChannelOperationGrant(scope="subscribe"),
+    "subscription.search": ChannelOperationGrant(scope="subscribe"),
+    "subscription.list": ChannelOperationGrant(scope="subscribe"),
+    "subscription.get": ChannelOperationGrant(scope="subscribe"),
+    "subscription.find": ChannelOperationGrant(scope="subscribe"),
+    "subscription.history": ChannelOperationGrant(scope="subscribe"),
+    "subscription.delete": ChannelOperationGrant(scope="subscribe"),
+    "subscription.delete_by_media": ChannelOperationGrant(scope="subscribe"),
+    "subscription.status.update": ChannelOperationGrant(scope="subscribe"),
+    "subscription.reset": ChannelOperationGrant(scope="subscribe"),
+    "subscription.files": ChannelOperationGrant(scope="subscribe"),
+    "subscription.execution.list": ChannelOperationGrant(scope="subscribe"),
+    "subscription.execution.get": ChannelOperationGrant(scope="subscribe"),
+    "subscription.execution.cancel": ChannelOperationGrant(scope="subscribe"),
+    # 媒体库存在性是受控的只读查询，和个人播放进度/最近入库列表分开授权。
+    "library.exists": ChannelOperationGrant(scope="library"),
+    "media.search": ChannelOperationGrant(public=True),
+    "media.person.search": ChannelOperationGrant(public=True),
+    "media.person.credits": ChannelOperationGrant(public=True),
+    "media.episode_schedule": ChannelOperationGrant(public=True),
+    "media.detail": ChannelOperationGrant(public=True),
+    "media.episode_groups": ChannelOperationGrant(public=True),
+    "media.episode_group.seasons": ChannelOperationGrant(public=True),
+    "media.seasons": ChannelOperationGrant(public=True),
+    "music.recognize": ChannelOperationGrant(public=True),
+    "music.explore": ChannelOperationGrant(public=True),
+    "music.album.get": ChannelOperationGrant(public=True),
+    "music.album.related": ChannelOperationGrant(public=True),
+    "music.artist.get": ChannelOperationGrant(public=True),
+    "music.artist.albums": ChannelOperationGrant(public=True),
+    "music.artist.related": ChannelOperationGrant(public=True),
+    "recommendation.list": ChannelOperationGrant(public=True),
+    "subscription.shares": ChannelOperationGrant(public=True),
+    "subscription.popular": ChannelOperationGrant(public=True),
+    "subscription.share.statistics": ChannelOperationGrant(public=True),
+    "plugin.statistics": ChannelOperationGrant(public=True),
+})
+
+
+def channel_operation_grant(operation_id: str) -> ChannelOperationGrant | None:
+    """
+    返回固定 operation 的渠道能力声明。
+
+    :param operation_id: 宿主注册的 Agent operation 标识
+    :return: 对应声明；未向渠道注册的 operation 返回 None
+    """
+    return CHANNEL_OPERATION_GRANTS.get(operation_id)
+
+
+# 普通渠道成员和公共资料查询均从共享注册表投影，避免 API 策略和授权服务各维护一份白名单。
 CHANNEL_OPERATION_SCOPES = {
-    "media.recognize": "search",
-    "search.torrents": "search",
-    "download.add": "download",
-    "download.artist_collection": "download",
-    "download.history.list": "download",
-    "download.tasks.active": "download",
-    "download.clients": "download",
-    "download.paths": "download",
-    "subscription.add": "subscribe",
-    "subscription.update": "subscribe",
-    "subscription.search": "subscribe",
-    "subscription.list": "subscribe",
-    "subscription.get": "subscribe",
-    "subscription.find": "subscribe",
-    "subscription.history": "subscribe",
-    "subscription.delete": "subscribe",
-    "subscription.delete_by_media": "subscribe",
-    "subscription.status.update": "subscribe",
-    "subscription.reset": "subscribe",
-    "subscription.files": "subscribe",
-    "subscription.execution.list": "subscribe",
-    "subscription.execution.get": "subscribe",
-    "subscription.execution.cancel": "subscribe",
+    operation_id: grant.scope
+    for operation_id, grant in CHANNEL_OPERATION_GRANTS.items()
+    if grant.scope is not None
 }
-
-# 已审计的公共资料查询，已授权成员也可以在固定自身身份下读取。
 CHANNEL_PUBLIC_OPERATIONS = frozenset(
-    {
-        "media.search",
-        "media.person.search",
-        "media.person.credits",
-        "media.episode_schedule",
-        "media.detail",
-        "media.episode_groups",
-        "media.episode_group.seasons",
-        "media.seasons",
-        "music.recognize",
-        "music.explore",
-        "music.album.get",
-        "music.album.related",
-        "music.artist.get",
-        "music.artist.albums",
-        "music.artist.related",
-        "recommendation.list",
-        "subscription.shares",
-        "subscription.popular",
-        "subscription.share.statistics",
-        "plugin.statistics",
-    }
+    operation_id for operation_id, grant in CHANNEL_OPERATION_GRANTS.items() if grant.public
 )
 
 # 网页普通用户支持的顶层权限分类；admin 标记不能授予超级管理员身份。
-WEB_PERMISSION_CATEGORIES = ("discovery", "search", "subscribe", "manage")
+WEB_PERMISSION_CATEGORIES = ("discovery", "search", "subscribe", "manage", "agent")
 
 # 网页权限分类的中文名称，用于向模型说明当前用户具备的真实边界。
 WEB_PERMISSION_CATEGORY_LABELS = {
@@ -107,6 +177,7 @@ WEB_PERMISSION_CATEGORY_LABELS = {
     "search": "资源搜索",
     "subscribe": "订阅管理",
     "manage": "系统管理（站点/下载/历史/文件/工作流等受托管理项）",
+    "agent": "智能助手",
 }
 
 # 网页功能级权限键的中文名称，与前端权限配置保持一致。
@@ -189,7 +260,10 @@ WEB_OPERATION_REQUIREMENTS: dict[str, tuple[WebPermissionRequirement, ...]] = {
     "subtitle.search.media": (("search", "search.resource"),),
     "download.add": (("search", "search.resource"), ("subscribe", None)),
     "download.artist_collection": (("search", "search.resource"), ("subscribe", "subscribe.music")),
+    # 站点和工作流编辑器仅需已启用下载器的名称和类型。
     "download.clients": (
+        ("manage", "manage.site"),
+        ("manage", "manage.workflow"),
         ("search", "search.resource"),
         ("subscribe", None),
         ("manage", "manage.downloading"),
@@ -241,7 +315,8 @@ WEB_OPERATION_REQUIREMENTS: dict[str, tuple[WebPermissionRequirement, ...]] = {
     "subscription.follow.list": (("manage", None),),
     "subscription.follow.add": (("manage", None),),
     "subscription.follow.delete": (("manage", None),),
-    # 受托管理：站点
+    # 受托管理：站点。完整配置与供搜索、订阅选择的 site.list 分开授权。
+    "site.get": (("manage", "manage.site"),),
     "site.add": (("manage", "manage.site"),),
     "site.update": (("manage", "manage.site"),),
     "site.delete": (("manage", "manage.site"),),
@@ -253,12 +328,14 @@ WEB_OPERATION_REQUIREMENTS: dict[str, tuple[WebPermissionRequirement, ...]] = {
     "site.priorities.update": (("manage", "manage.site"),),
     "site.category": (("manage", "manage.site"),),
     "site.resource": (("manage", "manage.site"),),
-    "site.searchable": (("manage", "manage.site"),),
-    "site.rss": (("manage", "manage.site"),),
+    "site.searchable": (("manage", "manage.site"), ("search", "search.resource")),
+    # 订阅和工作流编辑器也需要选择 RSS 站点，普通用户只接收脱敏后的选项。
+    "site.rss": (("manage", "manage.site"), ("subscribe", None), ("manage", "manage.workflow")),
     "site.test": (("manage", "manage.site"),),
     "site.statistics": (("manage", "manage.site"),),
     "site.statistic": (("manage", "manage.site"),),
     # 受托管理：下载与整理历史
+    "download.manage": (("manage", "manage.downloading"),),
     "download.history.delete": (("manage", "manage.downloading"),),
     "transfer.history": (("manage", "manage.history"),),
     "transfer.history.delete": (("manage", "manage.history"),),
@@ -378,6 +455,16 @@ def has_web_permission(
     return True
 
 
+def has_web_agent_permission(permissions: Mapping[str, Any] | None) -> bool:
+    """
+    判断网页用户是否拥有独立的智能助手访问权限。
+
+    :param permissions: 当前网页用户权限
+    :return: 是否明确授予智能助手能力
+    """
+    return has_web_permission(False, permissions, "agent")
+
+
 def _resolve_subscribe_media_feature(media_type: str | None) -> str | None:
     """
     将订阅请求中的媒体类型映射到对应的功能级权限键。
@@ -442,6 +529,25 @@ def authorize_web_operation(
             labels.append(label)
     needed = "或".join(f"「{label}」" for label in labels)
     return False, f"权限不足：当前账号缺少{needed}权限，无法执行操作 {operation_id}"
+
+
+def linked_account_allows_scope(permissions: Mapping[str, Any], scope: str) -> bool:
+    """
+    将渠道能力限制在关联的普通网页账号可用范围内。
+
+    渠道对话独立审批。网页权限没有单独的媒体库分类，沿用库存查询的操作权限，
+    保留资源搜索等功能级限制。
+
+    :param permissions: 关联网页账号的当前权限
+    :param scope: 渠道审批或准入规则已授予的能力
+    :return: 关联账号是否允许保留该能力
+    """
+    if scope == "agent_chat":
+        return True
+    if scope == "library":
+        return authorize_web_operation(False, permissions, "library.exists")[0]
+    category = {"schedule": "subscribe", "download": "manage"}.get(scope, scope)
+    return permissions.get(category) is True
 
 
 def describe_web_permissions(

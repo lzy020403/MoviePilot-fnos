@@ -720,6 +720,16 @@ class SiteOper(DbOper):
             lambda session: SiteUserData.get_latest(session)
         )
 
+    def get_missing_icon_site_ids(self) -> set[int]:
+        """
+        仅查询缺少图标内容的启用站点主键，避免逐站读取图标正文。
+        """
+        cached = select(SiteIcon.id).where(
+            SiteIcon.domain == Site.domain, SiteIcon.base64 != "",
+        ).exists()
+        statement = select(Site.id).where(Site.is_active.is_(True), Site.domain != "", ~cached)
+        return self._execute_sync_query(lambda session: set(session.scalars(statement)))
+
     def get_icon_by_domain(self, domain: str) -> Optional[SiteIcon]:
         """
         按域名获取站点图标
@@ -770,10 +780,9 @@ class SiteOper(DbOper):
 
                 if seconds is not None:
                     note[lst_date] = seconds or 1
-                    avg_times = len(note.keys())
-                    if avg_times > 10:
+                    if len(note) > 10:
                         note = dict(sorted(note.items(), key=lambda x: x[0], reverse=True)[:10])
-                    avg_seconds = sum([v for v in note.values()]) // avg_times
+                    avg_seconds = sum(note.values()) // len(note)
 
                 for key, value in {
                     "success": sta.success + 1,
@@ -839,12 +848,11 @@ class SiteOper(DbOper):
                 avg_seconds = None
                 if seconds is not None:
                     note[lst_date] = seconds or 1
-                    avg_times = len(note.keys())
-                    if avg_times > 10:
+                    if len(note) > 10:
                         note = dict(sorted(
                             note.items(), key=lambda item: item[0], reverse=True
                         )[:10])
-                    avg_seconds = sum(note.values()) // avg_times
+                    avg_seconds = sum(note.values()) // len(note)
                 sta.success += 1
                 sta.seconds = avg_seconds or sta.seconds
                 sta.lst_state = 0

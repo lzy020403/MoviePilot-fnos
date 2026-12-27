@@ -6,9 +6,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
+from types import MappingProxyType
 from typing import Any, Optional, cast
 
-from sqlalchemy import func, select, update
+from sqlalchemy import Select, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
@@ -18,6 +19,7 @@ from app.application.security.user import (
     ChainUserRepository,
     FrozenJson,
     LastActiveSuperuserError,
+    OwnerNotificationSettings,
     UserAuthSnapshot,
     UserNameConflictError,
     UserRepository,
@@ -186,6 +188,11 @@ class SqlAlchemyUserRepository(UserRepository):
         old_name = model.name
         new_name = str(payload.get("name", old_name))
         values = {key: value for key, value in payload.items() if key != "id"}
+        # 旧客户端保存完整权限时没有 agent 字段，在锁内保留账号的当前助手授权。
+        if "permissions" in values and isinstance(model.permissions, Mapping) and "agent" in model.permissions:
+            permissions = dict(values["permissions"] or {})
+            permissions.setdefault("agent", model.permissions["agent"])
+            values["permissions"] = permissions
         for key, value in values.items():
             setattr(model, key, value)
         try:
@@ -374,8 +381,10 @@ class TransactionalUserRepository(ChainUserRepository):
             return None
         settings = dict(user.settings)
         settings.pop("apppush", None)
-        if user.is_active and user.notification_identity:
+        settings.pop("webpush", None)
+        if user.is_active and user.account_type == "local" and user.notification_identity:
             settings["apppush"] = user.notification_identity
+            settings["webpush"] = user.notification_identity
         return settings
 
     async def async_get_notification_settings(
@@ -390,23 +399,62 @@ class TransactionalUserRepository(ChainUserRepository):
             return None
         settings = dict(user.settings)
         settings.pop("apppush", None)
-        if user.is_active and user.notification_identity:
+        settings.pop("webpush", None)
+        if user.is_active and user.account_type == "local" and user.notification_identity:
             settings["apppush"] = user.notification_identity
+            settings["webpush"] = user.notification_identity
         return settings
+
+    @staticmethod
+    def _owner_notification_query(owner_identity: str) -> Select[tuple[User]]:
+        """
+        按稳定通知身份查询当前启用的本地账号。
+        """
+        return select(User).where(
+            User.notification_identity == owner_identity, User.is_active.is_(True), User.account_type == "local",
+        )
+
+    @staticmethod
+    def _owner_notification_settings(user: User | None) -> Optional[OwnerNotificationSettings]:
+        """
+        从同一账号记录提取用户名和通知目标，设备推送使用服务器保存的身份。
+        """
+        if user is None:
+            return None
+        targets = MappingProxyType({
+            **_to_snapshot(user).settings,
+            "apppush": user.notification_identity,
+            "webpush": user.notification_identity,
+        })
+        return OwnerNotificationSettings(username=user.name, targets=targets)
+
+    def get_owner_notification_settings(self, owner_identity: str) -> Optional[OwnerNotificationSettings]:
+        """
+        在一次同步查询中读取归属账号的用户名和当前通知目标。
+        """
+        with self._sync_session() as session:
+            return self._owner_notification_settings(session.scalar(self._owner_notification_query(owner_identity)))
+
+    async def async_get_owner_notification_settings(self, owner_identity: str) -> Optional[OwnerNotificationSettings]:
+        """
+        在一次异步查询中读取归属账号的用户名和当前通知目标。
+        """
+        async with self._async_session() as session:
+            return self._owner_notification_settings(await session.scalar(self._owner_notification_query(owner_identity)))
 
     def get_notification_broadcast_targets(self) -> Mapping[str, tuple[str, ...]]:
         """
         在独立会话中读取启用账号的通知身份，不使用可编辑的个人设置。
 
-        :return: AppPush 的明确接收账号集合；没有可用账号时返回空字典
+        :return: AppPush 与 WebPush 的明确接收账号集合；没有可用账号时返回空字典
         """
         with self._sync_session() as session:
             owners = tuple(session.execute(
                 select(User.notification_identity)
-                .where(User.is_active.is_(True), User.notification_identity != "")
+                .where(User.is_active.is_(True), User.account_type == "local", User.notification_identity != "")
                 .order_by(User.id)
             ).scalars())
-        return {"apppush": owners} if owners else {}
+        return {"apppush": owners, "webpush": owners} if owners else {}
 
     async def async_get_notification_broadcast_targets(self) -> Mapping[str, tuple[str, ...]]:
         """
@@ -417,10 +465,10 @@ class TransactionalUserRepository(ChainUserRepository):
         async with self._async_session() as session:
             owners = tuple((await session.execute(
                 select(User.notification_identity)
-                .where(User.is_active.is_(True), User.notification_identity != "")
+                .where(User.is_active.is_(True), User.account_type == "local", User.notification_identity != "")
                 .order_by(User.id)
             )).scalars())
-        return {"apppush": owners} if owners else {}
+        return {"apppush": owners, "webpush": owners} if owners else {}
 
     def find_name_by_bindings(
         self,

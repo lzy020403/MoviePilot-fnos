@@ -32,6 +32,8 @@ class CleanupPolicy:
     :param agent_task_run_days: Agent 任务运行记录保留天数，0 表示不清理
     :param outbox_completed_days: 已完成的 Outbox 消息保留天数，0 表示不清理
     :param outbox_dead_days: Outbox 死信保留天数，0 表示不清理
+    :param subscribe_activity_empty_days: 空跑订阅轮次保留天数，0 表示不清理
+    :param subscribe_activity_days: 其他终态订阅轮次保留天数，0 表示不清理
     """
 
     enabled: bool
@@ -45,6 +47,8 @@ class CleanupPolicy:
     agent_task_run_days: int
     outbox_completed_days: int
     outbox_dead_days: int
+    subscribe_activity_empty_days: int = 0
+    subscribe_activity_days: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,12 +60,14 @@ class CleanupPlan:
     :param retention_days: 当前清理项的保留天数
     :param cutoff: 按存储层格式生成的截止日期或时间字符串
     :param delete_batch: 接收当前数据库会话并删除一批记录，返回实际删除条数
+    :param retention_required: 是否因保留期非正数而跳过；无归属活动回收不依赖历史保留期
     """
 
     name: str
     retention_days: int
     cutoff: str
     delete_batch: Callable[[Any], int]
+    retention_required: bool = True
 
 
 class CleanupRepository(Protocol):
@@ -162,6 +168,28 @@ class CleanupRepository(Protocol):
         """
         ...
 
+    def delete_subscribe_activity_orphans(self, db: Any, limit: int) -> int:
+        """
+        有界回收已无订阅和完成历史归属的活动。
+
+        :param db: 调用方当前维护会话，本方法不提交事务
+        :param limit: 本批最多回收的活动行数
+        :return: 本批暂存删除的活动行数，0 表示没有无归属活动
+        """
+        ...
+
+    def delete_subscribe_activity(self, db: Any, cutoff: str, limit: int, *, empty: bool) -> int:
+        """
+        分批删除过期且无需恢复的订阅搜索或刷新轮次。
+
+        :param db: 调用方当前维护会话，本方法不提交事务
+        :param cutoff: 轮次结束时间截止点，使用 UTC ISO 时间字符串格式
+        :param limit: 本批最多删除的轮次行数
+        :param empty: 为真时只清理空跑终态，否则清理其余已知终态
+        :return: 本批暂存删除的轮次行数
+        """
+        ...
+
     def delete_agent_chats(self, db: Any, cutoff: str, limit: int) -> int:
         """
         删除早于截止时间且未被任务引用的 Agent 会话。
@@ -190,6 +218,28 @@ class CleanupRepository(Protocol):
 
         :param db: 调用方当前维护会话，本方法不提交事务
         :param cutoff: 任务运行开始时间截止点，使用存储层时间字符串格式
+        :param limit: 本批最多删除的记录数
+        :return: 本批暂存删除的记录数，0 表示没有满足条件的记录
+        """
+        ...
+
+    def delete_subscription_search_tasks(self, db: Any, cutoff: str, limit: int) -> int:
+        """
+        删除早于截止时间且处于终态的订阅搜索子任务。
+
+        :param db: 调用方当前维护会话，本方法不提交事务
+        :param cutoff: 搜索任务更新时间截止点，使用 UTC ISO 时间字符串格式
+        :param limit: 本批最多删除的记录数
+        :return: 本批暂存删除的记录数，0 表示没有满足条件的记录
+        """
+        ...
+
+    def delete_subscription_search_batches(self, db: Any, cutoff: str, limit: int) -> int:
+        """
+        删除早于截止时间、处于终态且无子任务引用的订阅搜索批次。
+
+        :param db: 调用方当前维护会话，本方法不提交事务
+        :param cutoff: 搜索批次更新时间截止点，使用 UTC ISO 时间字符串格式
         :param limit: 本批最多删除的记录数
         :return: 本批暂存删除的记录数，0 表示没有满足条件的记录
         """
@@ -343,7 +393,7 @@ class DataCleanupService:
         """
         执行单表计划并把成功、跳过或失败状态写入总报告。
         """
-        if plan.retention_days <= 0:
+        if plan.retention_required and plan.retention_days <= 0:
             report["tables"][plan.name] = {
                 "deleted": 0,
                 "batches": 0,
@@ -505,6 +555,16 @@ class DataCleanupService:
                 ),
             ),
             CleanupPlan(
+                "subscribeactivity_orphans",
+                0,
+                "unowned",
+                lambda db: self._repository.delete_subscribe_activity_orphans(
+                    db, batch_size
+                ),
+                retention_required=False,
+            ),
+            *self._subscribe_activity_plans(policy, started_at, batch_size),
+            CleanupPlan(
                 "agentchat",
                 policy.agent_chat_days,
                 agent_chat_cutoff,
@@ -529,6 +589,22 @@ class DataCleanupService:
                 ),
             ),
             CleanupPlan(
+                "subscriptionsearchtask",
+                policy.outbox_completed_days,
+                outbox_completed_cutoff,
+                lambda db: self._repository.delete_subscription_search_tasks(
+                    db, outbox_completed_cutoff, batch_size
+                ),
+            ),
+            CleanupPlan(
+                "subscriptionsearchbatch",
+                policy.outbox_completed_days,
+                outbox_completed_cutoff,
+                lambda db: self._repository.delete_subscription_search_batches(
+                    db, outbox_completed_cutoff, batch_size
+                ),
+            ),
+            CleanupPlan(
                 "outbox_completed",
                 policy.outbox_completed_days,
                 outbox_completed_cutoff,
@@ -545,6 +621,30 @@ class DataCleanupService:
                 ),
             ),
         ]
+
+    def _subscribe_activity_plans(
+        self, policy: CleanupPolicy, started_at: datetime, batch_size: int,
+    ) -> tuple[CleanupPlan, CleanupPlan]:
+        """
+        为两类终态轮次生成独立保留计划，使用兼容秒和毫秒记录的 UTC 整秒截止点。
+        """
+        started_at = started_at.replace(microsecond=0)
+        empty_cutoff = self._utc_cutoff(started_at, policy.subscribe_activity_empty_days)
+        terminal_cutoff = self._utc_cutoff(started_at, policy.subscribe_activity_days)
+        return (
+            CleanupPlan(
+                "subscribeactivity_empty",
+                policy.subscribe_activity_empty_days,
+                empty_cutoff,
+                lambda db: self._repository.delete_subscribe_activity(db, empty_cutoff, batch_size, empty=True),
+            ),
+            CleanupPlan(
+                "subscribeactivity_terminal",
+                policy.subscribe_activity_days,
+                terminal_cutoff,
+                lambda db: self._repository.delete_subscribe_activity(db, terminal_cutoff, batch_size, empty=False),
+            ),
+        )
 
     def _cleanup_in_batches(
         self,
@@ -611,6 +711,8 @@ def read_cleanup_policy() -> CleanupPolicy:
         agent_task_run_days=_normalize_days(config.data_cleanup_agent_task_run_days),
         outbox_completed_days=_normalize_days(config.data_cleanup_outbox_completed_days),
         outbox_dead_days=_normalize_days(config.data_cleanup_outbox_dead_days),
+        subscribe_activity_empty_days=_normalize_days(config.data_cleanup_subscribe_activity_empty_days),
+        subscribe_activity_days=_normalize_days(config.data_cleanup_subscribe_activity_days),
     )
 
 

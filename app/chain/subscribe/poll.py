@@ -70,11 +70,12 @@ class SubscriptionRefreshPoll:
         """
         try:
             while True:
-                sites = self.owner.get_subscribed_sites()
+                music_sites: set[int] = set()
+                sites = self.owner.get_subscribed_sites(music_sites=music_sites)
                 if sites is None or self.stopped:
                     break
                 indexers = self.torrents.refresh_indexers(sites)
-                self._dispatch(indexers)
+                self._dispatch(indexers, music_sites)
                 if self.schedule.matching_due(datetime.now(timezone.utc)) and not self.stopped:
                     self._match(indexers)
                 if not self.pending:
@@ -94,8 +95,7 @@ class SubscriptionRefreshPoll:
         复用全部有效站点的共享候选排序；匹配异常时保留意图供下一轮恢复。
         """
         domains = {site_domain(indexer.get("domain")) for indexer in indexers}
-        candidates = {domain: contexts for domain, contexts in self.torrents.get_torrents().items()
-                      if domain in domains}
+        candidates = self.torrents.iter_cached_sites(domains=domains)
         names = {indexer["id"]: indexer.get("name") for indexer in indexers}
         facts = tuple({**fact, "name": names[site_id]} for site_id, fact in self.facts.items() if site_id in names)
         self.owner.match(candidates, mtype=None, site_facts=facts, source="automatic")
@@ -103,7 +103,7 @@ class SubscriptionRefreshPoll:
         self.facts.clear()
         self._save()
 
-    def _dispatch(self, indexers: list[dict[str, Any]]) -> None:
+    def _dispatch(self, indexers: list[dict[str, Any]], music_sites: set[int]) -> None:
         """
         按等待时间提交到期站点，已在途的站点只保留一次到期机会。
         """
@@ -117,7 +117,7 @@ class SubscriptionRefreshPoll:
             if site_id in active_ids or site_id not in by_id:
                 continue
             future = ThreadHelper().submit(self.torrents.refresh_site, by_id[site_id], "spider",
-                                           self.owner.has_music_subscribe())
+                                           site_id in music_sites)
             self.pending[future] = site_id, now
         self._save()
 

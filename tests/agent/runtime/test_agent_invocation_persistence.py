@@ -19,6 +19,9 @@ from app.db.maintenance import DatabaseCleanupRepository
 from app.db.models.agentchat import AgentChat
 from app.db.models.agentinvocation import AgentInvocation
 from app.db.models.agenttask import AgentTask
+from app.db.models.subscribe import Subscribe
+from app.db.models.subscribeactivity import SubscribeActivity
+from app.db.models.subscribehistory import SubscribeHistory
 from app.db.oper.agentchat import AgentChatOper
 
 DIGEST = sha256(b'{"operation_id":"downloads.add"}').hexdigest()
@@ -28,11 +31,13 @@ IDENTITY = InvocationIdentity("user-1", "chat-1", "call-1")
 @pytest.fixture
 def invocation_store(tmp_path):
     """
-    用真实独立 SQLite 文件覆盖跨线程和重建适配器的持久行为。
+    用真实独立 SQLite 文件覆盖跨线程、重建适配器及共享维护的持久行为。
+
+    共享维护始终检查订阅无归属活动，因此同时建立活动和两张归属表。
     """
     path = tmp_path / "invocations.db"
     engine = create_engine(f"sqlite:///{path}", connect_args={"timeout": 20})
-    for model in (AgentInvocation, AgentChat, AgentTask):
+    for model in (AgentInvocation, AgentChat, AgentTask, Subscribe, SubscribeHistory, SubscribeActivity):
         model.__table__.create(engine)
     factory = sessionmaker(bind=engine)
     yield TransactionalInvocationRepository(factory), factory, path
@@ -266,7 +271,7 @@ async def test_async_chat_deletion_shares_receipt_transaction(invocation_store):
 
 def test_retention_cleanup_preserves_recovery_chats_and_receipts(invocation_store):
     """
-    共享保留期回收已确认回执会话，未知和运行中记录不随年龄回收。
+    会话清理与孤立回执各自执行，未知和运行中记录不随年龄回收。
     """
     store, factory, _path = invocation_store
     for name, status in (("done", "succeeded"), ("submitted", "pending"), ("unknown", "unknown"), ("running", "running")):
@@ -277,6 +282,10 @@ def test_retention_cleanup_preserves_recovery_chats_and_receipts(invocation_stor
             store.finish(identity, claim_token=claim.record.claim_token, status=status)
     with factory.begin() as session:
         assert DatabaseCleanupRepository.delete_agent_chats(session, "2021-01-01", 10) == 2
+    with factory() as session:
+        assert set(session.execute(select(AgentInvocation.status)).scalars()) == {"succeeded", "pending", "unknown", "running"}
+    with factory.begin() as session:
+        assert DatabaseCleanupRepository.delete_agent_invocations(session, "2100-01-01", 10) == 2
     with factory() as session:
         assert set(session.execute(select(AgentChat.session_id)).scalars()) == {"unknown", "running"}
         assert set(session.execute(select(AgentInvocation.status)).scalars()) == {"unknown", "running"}

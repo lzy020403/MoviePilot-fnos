@@ -15,6 +15,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from app.adapters.system.host import SystemUtils
 from app.application.directory import DirectoryHelper
 from app.application.messaging.message import MessageHelper
+from app.application.storage import StorageHelper, StorageSnapshot, storage_module_invocation
 from app.foundation.singleton import SingletonClass
 from app.monitor.dispatcher import TransferDispatcher
 from app.monitor.poller import RemotePoller
@@ -22,6 +23,7 @@ from app.monitor.recovery import RecoveryExecutor, RecoveryState, probe_path
 from app.monitor.snapshot import SnapshotStore
 from app.monitor.syslimits import decide_monitor_mode, get_system_optimization_tips
 from app.monitor.watcher import LocalDirectoryWatcher
+from app.runtime.features import media_enabled
 from app.runtime.log import logger
 from app.runtime.reload import ConfigReloadMixin
 from app.runtime.settings import get_runtime_setting
@@ -37,9 +39,9 @@ class Monitor(ConfigReloadMixin, metaclass=SingletonClass):
     # 除目录配置外，同时监听仅在监控线程创建时读取的环境变量：这两项经
     # /system/env 保存后运行时值虽已更新，但已运行的监控不会重新决策模式，
     # 必须触发 init() 全量重建才能生效（MONITOR_RESCAN_DELAYS 为实时解析，无需在列）
-    CONFIG_WATCH = {SystemConfigKey.Directories.value,
+    CONFIG_WATCH = {SystemConfigKey.Directories.value, SystemConfigKey.Storages.value,
                     "MONITOR_NETWORK_FAST_MODE",
-                    "MONITOR_POLL_DELAY_NETWORK"}
+                    "MONITOR_POLL_DELAY_NETWORK", "MUSIC_ENABLE"}
     # 目录监控健康检查间隔（秒）
     WATCHDOG_INTERVAL = 60
     # 连续多少个健康检查周期无新增重启后才宣告恢复，避免反复崩溃时告警刷屏
@@ -130,6 +132,7 @@ class Monitor(ConfigReloadMixin, metaclass=SingletonClass):
         """
         return "目录监控"
 
+    @storage_module_invocation()
     def save_snapshot(self, storage: str, snapshot: dict[str, Any], file_count: int = 0,
                       last_snapshot_time: Optional[float] = None) -> None:
         """
@@ -137,12 +140,14 @@ class Monitor(ConfigReloadMixin, metaclass=SingletonClass):
         """
         self._store.save(storage, snapshot, file_count=file_count, last_snapshot_time=last_snapshot_time)
 
+    @storage_module_invocation()
     def load_snapshot(self, storage: str) -> Optional[dict[str, Any]]:
         """
         从文件缓存加载快照。
         """
         return self._store.load(storage)
 
+    @storage_module_invocation()
     def reset_snapshot(self, storage: str) -> bool:
         """
         重置快照，强制下次扫描时重新建立基准。
@@ -216,7 +221,10 @@ class Monitor(ConfigReloadMixin, metaclass=SingletonClass):
             return False
 
         # 读取目录配置
-        monitor_dirs = DirectoryHelper().get_download_dirs()
+        storage_snapshot = StorageSnapshot(StorageHelper.get_storagies())
+        monitor_dirs = [storage_snapshot.bind_directory(directory)
+                        for directory in DirectoryHelper().get_download_dirs() if media_enabled(directory.media_type)]
+        self._store.configure_storage_aliases(storage_snapshot.legacy_snapshot_aliases)
         if not self.__accepting_work():
             return False
         if not monitor_dirs:
@@ -240,7 +248,7 @@ class Monitor(ConfigReloadMixin, metaclass=SingletonClass):
 
         deduped: Dict[str, Any] = {}
         for mon_dir in valid_dirs:
-            key = f"{mon_dir.storage}_{mon_dir.download_path}"
+            key = f"{mon_dir.storage or 'local'}_{mon_dir.download_path}"
             if key in deduped:
                 logger.warn(f"监控配置重复，忽略后一条: {mon_dir.download_path}"
                             f"（媒体库 {mon_dir.library_path}）")
@@ -266,7 +274,8 @@ class Monitor(ConfigReloadMixin, metaclass=SingletonClass):
             # 检查媒体库目录是不是下载目录的子目录
             mon_path = Path(cast(str, mon_dir.download_path))
             target_path = Path(cast(str, mon_dir.library_path))
-            if target_path.is_relative_to(mon_path):
+            if ((mon_dir.storage or "local") == (mon_dir.library_storage or mon_dir.storage or "local")
+                    and target_path.is_relative_to(mon_path)):
                 logger.warn(f"{target_path} 是监控目录 {mon_path} 的子目录，无法监控！")
                 messagehelper.put(f"{target_path} 是监控目录 {mon_path} 的子目录，无法监控", title="目录监控")
                 continue
@@ -941,6 +950,7 @@ class Monitor(ConfigReloadMixin, metaclass=SingletonClass):
         logger.info(message)
         MessageHelper().put(message, title="目录监控")
 
+    @storage_module_invocation()
     def polling_observer(self, storage: str, mon_paths: List[Path]) -> None:
         """
         轮询监控：执行一轮快照并按结果动态调整监控间隔。

@@ -18,11 +18,22 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 # 与对应 SKILL.md 同步维护，重新生成不能回退用户同步所需的版本。
-MOVIEPILOT_API_SKILL_VERSION = "81"
-DATABASE_OPERATION_SKILL_VERSION = "20"
+MOVIEPILOT_API_SKILL_VERSION = "88"
+DATABASE_OPERATION_SKILL_VERSION = "24"
 
 
 DATABASE_TABLE_GUIDES: dict[str, tuple[str, str, str]] = {
+    "channelruletaskgrant": (
+        "Stores scheduled-task grants derived from channel rules, tied to member and policy revisions.",
+        "Inspecting which rule scopes and authorization revision granted an existing scheduled task.",
+        "Owned by channel authorization. Never forge grants, change scopes, or bypass current policy and revocation checks.",
+    ),
+    "webpushsubscription": (
+        "Stores browser push endpoints, keys, immutable account ownership, and registration revisions.",
+        "Checking account-specific delivery, device registration conflicts, and expired endpoint cleanup.",
+        "Owned by the browser notification service. Use authenticated registration or cancellation APIs; "
+        "never replace owners, copy keys, or bypass revision checks through direct writes.",
+    ),
     "channelauthorization": (
         "Stores per-instance channel authorization, approval state, scopes, and immutable business ownership.",
         "Inspecting requests, member capabilities, suspension, and legacy whitelist migration.",
@@ -32,6 +43,11 @@ DATABASE_TABLE_GUIDES: dict[str, tuple[str, str, str]] = {
         "Stores web-initiated one-time channel binding digests and their five-minute expiry.",
         "Checking expiry or consumption without reading or reconstructing the original binding code.",
         "Consumed atomically by two-sided identity verification; never extend expiry, forge digests, or replace owners directly.",
+    ),
+    "channelinboundreceipt": (
+        "Stores short-lived digests of verified inbound channel events and their expiry times.",
+        "Checking whether replay protection has recorded verified inbound events.",
+        "Owned by verified ingress. The host claims and expires these rows in short database transactions.",
     ),
     "alembic_version": (
         "Records the Alembic migration revision currently applied to the database.",
@@ -83,15 +99,38 @@ DATABASE_TABLE_GUIDES: dict[str, tuple[str, str, str]] = {
         "Inspecting pending infohashes, target scopes, subscription links, expiry timestamps, and duplicate-submission locks.",
         "Recovery state owned by download reconciliation; never delete or alter rows manually to bypass duplicate protection, and ordinary history retention does not purge it.",
     ),
+    "downloadtask": (
+        "Stores internal account bindings keyed by downloader instance and torrent hash, without downloader labels.",
+        "Inspecting a task's immutable account owner and optional creation-history reference.",
+        "Written atomically with new downloads; reuse preserves the owner and history cleanup keeps the binding. "
+        "Never forge owners or use direct writes to claim another account's tasks.",
+    ),
+    "mediaserverfavorite": (
+        "Stores per-user media-server item favorites keyed by immutable owner identity, server name, and item ID.",
+        "Checking or listing a user's favorited movies, series, seasons, or episodes across media servers.",
+        "Manage changes through the mediaserver favorite API endpoints so ownership and metadata snapshots stay valid.",
+    ),
     "mediaserveritem": (
         "Stores the local index and canonical media identity projected from media-server libraries.",
         "Checking library presence, server/library/path placement, and season information.",
         "This is a rebuildable projection; writes and cleanup belong to media-server synchronization.",
     ),
+    "mcpapikey": (
+        "Stores per-user personal MCP API key metadata, expiry, last-used timestamp, and SHA-256 digests; "
+        "raw secrets are never stored and credentials are restricted to MCP endpoints.",
+        "Authorized diagnostics of a user's MCP key ownership, expiry, or revocation status without disclosing digests.",
+        "Security-sensitive; create or revoke only through the authenticated /api/v1/mcp/keys API. "
+        "Never insert keys, extend expiry, change ownership, or copy digests into login credentials.",
+    ),
     "message": (
         "Stores inbound and outbound messages, channels, content, attachments, users, and timestamps.",
         "Paging notification history, distinguishing direction, or tracing duplicates by source.",
         "Written by messaging and notification services; clean it through the message API or retention job.",
+    ),
+    "musicartistalias": (
+        "Stores MusicBrainz artist IDs, canonical names, confirmed source-name or alias mappings, alias locale/type/primary metadata, and an optional manual display-name override.",
+        "Checking whether a previously seen music artist name already resolves to one MusicBrainz identity.",
+        "Written by optional artist-name normalization during music transfer; preserve ambiguous names and never merge identities by alias text alone. A manual display_name override applies to one MusicBrainz artist.",
     ),
     "outboxmessage": (
         "Stores externally visible side-effect intents committed atomically with business transactions.",
@@ -321,6 +360,10 @@ _MEDIA_TYPE_FIELD_VALUES: dict[tuple[str, str, str], str] = {
 # OpenAPI 无法表达的操作级 Agent 指引，在生成时追加到操作参数组之后，
 # 保证运行中的 Skill 包含这些指引，无需手动修改生成的 api/*.md。
 _OPERATION_NOTES: dict[str, list[str]] = {
+    "transfer.history.delete": [
+        "- 失败历史的目标路径与目标快照均为空时，勾选目标删除会返回 `already_missing` 并继续删除记录；"
+        "源文件仅在 `deletesrc=true` 时处理。持久失败任务仍须通过终态和结算版本校验，独立结算回执保留。",
+    ],
     "transfer.history.replan": [
         "- `path_params.history_id` 使用本次失败历史 ID，`body.task_id` 和 `body.settlement_revision` "
         "原样保留接管上下文中的任务与结算版本。",

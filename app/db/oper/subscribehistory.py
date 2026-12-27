@@ -6,7 +6,7 @@ import time
 from collections.abc import Mapping
 from typing import List, Optional, cast
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -16,9 +16,13 @@ from app.db.oper.query import (
     descending,
     enum_values,
     execute_page,
+    execute_template_page,
+    literal_contains,
+    media_group_keys,
     media_identity_conditions,
     music_type_condition,
 )
+from app.db.oper.subscribeactivity import SubscribeActivityOper
 from app.schemas.common import JsonData
 from app.schemas.query import (
     QueryPageRequest,
@@ -32,6 +36,35 @@ class SubscribeHistoryOper(DbOper):
     """
     订阅历史管理。
     """
+
+    async def async_template_page(
+        self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,
+        latest_only: bool = False,
+    ) -> tuple[list[SubscribeHistory], int]:
+        """
+        只读通知上下文选择器按媒体身份合并记录，再统计和分页。
+
+        :param page: 从一开始的页码
+        :param count: 当前页记录上限
+        :param media_type: 电影、电视剧或音乐；为空时不限类型
+        :param keyword: 标题的字面包含关键词
+        :param latest_only: 仅查询最新一条，结果总数为零或一
+        :return: 每个媒体身份最新的记录和去重后的总数
+        """
+        conditions = [SubscribeHistory.type == media_type] if media_type else []
+        if keyword:
+            conditions.append(literal_contains(SubscribeHistory.name, keyword))
+        order = [func.coalesce(SubscribeHistory.date, "").desc(), SubscribeHistory.id.desc()]
+        groups = media_group_keys(
+            record_id=SubscribeHistory.id, media_type=SubscribeHistory.type, media_source=SubscribeHistory.media_source,
+            media_id=SubscribeHistory.media_id, title=SubscribeHistory.name, year=SubscribeHistory.year,
+            season=SubscribeHistory.season, music_type=SubscribeHistory.music_type,
+        )
+        return cast(tuple[list[SubscribeHistory], int], await self._execute_async_query(
+            lambda session: execute_template_page(
+                session, SubscribeHistory, groups, order, conditions, page, count, latest_only=latest_only,
+            )
+        ))
 
     @staticmethod
     def _persistable(payload: Mapping[str, JsonData]) -> dict[str, JsonData]:
@@ -187,6 +220,7 @@ class SubscribeHistoryOper(DbOper):
         username: str,
         page: int = 1,
         count: int = 30,
+        *, owner_identity: str | None = None,
     ) -> List[SubscribeHistory]:
         """
         异步按媒体类型和用户分页查询订阅历史。
@@ -198,6 +232,7 @@ class SubscribeHistoryOper(DbOper):
                 username=username,
                 page=page,
                 count=count,
+                owner_identity=owner_identity,
             )
         )
 
@@ -213,6 +248,7 @@ class SubscribeHistoryOper(DbOper):
         self,
         mtype: str,
         username: str,
+        *, owner_identity: str | None = None,
     ) -> int:
         """
         异步统计指定媒体类型和 owner 的订阅历史。
@@ -222,6 +258,7 @@ class SubscribeHistoryOper(DbOper):
                 session,
                 mtype,
                 username,
+                owner_identity=owner_identity,
             )
         )
 
@@ -242,8 +279,64 @@ class SubscribeHistoryOper(DbOper):
             await self._execute_async_query(query),
         )
 
+    def delete(self, history_id: int) -> None:
+        """
+        删除订阅历史并在同一事务中回收不再归属的活动。
+
+        :param history_id: 要删除的订阅历史主键
+        """
+        self._execute_sync_write(lambda session: self._stage_delete_with_activity(session, history_id))
+
+    def stage_delete_sync(self, history_id: int) -> None:
+        """
+        在调用方同步事务中暂存历史删除及无归属活动回收。
+
+        :param history_id: 要删除的订阅历史主键
+        """
+        if not isinstance(self._db, Session):
+            raise RuntimeError("同步订阅历史删除需要调用方提供 Session")
+        self._stage_delete_with_activity(self._db, history_id)
+
+    @staticmethod
+    def _stage_delete_with_activity(session: Session, history_id: int) -> None:
+        """
+        捕获历史原活动键，删除记录后重新校验活动归属。
+
+        :param session: 当前操作持有的同步事务会话
+        :param history_id: 要删除的订阅历史主键
+        """
+        session.flush()
+        activity_key = session.scalar(select(SubscribeHistory.activity_key).where(SubscribeHistory.id == history_id))
+        session.execute(delete(SubscribeHistory).where(SubscribeHistory.id == history_id))
+        SubscribeActivityOper.reclaim_key(session, activity_key)
+
     async def async_delete(self, history_id: int) -> None:
         """
-        异步删除订阅历史。
+        异步删除订阅历史并在同一事务中回收不再归属的活动。
+
+        :param history_id: 要删除的订阅历史主键
         """
-        await self._stage_async_delete(SubscribeHistory, history_id)
+        await self._execute_async_write(lambda session: self._stage_async_delete_with_activity(session, history_id))
+
+    async def stage_delete(self, history_id: int) -> None:
+        """
+        在调用方异步事务中暂存历史删除及无归属活动回收。
+
+        :param history_id: 要删除的订阅历史主键
+        """
+        if not isinstance(self._db, AsyncSession):
+            raise RuntimeError("异步订阅历史删除需要调用方提供 AsyncSession")
+        await self._stage_async_delete_with_activity(self._db, history_id)
+
+    @staticmethod
+    async def _stage_async_delete_with_activity(session: AsyncSession, history_id: int) -> None:
+        """
+        在异步事务中捕获历史原活动键并共同暂存删除。
+
+        :param session: 当前操作持有的异步事务会话
+        :param history_id: 要删除的订阅历史主键
+        """
+        await session.flush()
+        activity_key = await session.scalar(select(SubscribeHistory.activity_key).where(SubscribeHistory.id == history_id))
+        await session.execute(delete(SubscribeHistory).where(SubscribeHistory.id == history_id))
+        await SubscribeActivityOper.async_reclaim_key(session, activity_key)

@@ -2,15 +2,40 @@
 验证微信渠道客户端的会话、消息和配置行为。
 """
 
+import asyncio
 import json
+import os
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
+from app.adapters.system.host import SystemUtils
 from app.modules.wechatclawbot import WechatClawBotModule
 from app.modules.wechatclawbot.wechatclawbot import ILinkClient, WechatClawBot
+from app.runtime.cache import DEFAULT_CACHE_REGION, FileCache
+from app.runtime.config import settings
+from app.runtime.extensions.service import ServiceConfigHelper
+from app.schemas.system import NotificationConf
 
 CLIENT_BASE_URL = "https://ilinkai.weixin.qq.com"
+
+
+def test_notification_only_clawbot_keeps_stable_identity_without_polling():
+    """
+    仅投递时不启动入站轮询，适配器配置不能覆盖宿主的身份或开关。
+    """
+    module = WechatClawBotModule()
+    config = NotificationConf(id="stable-connection", name="ClawBot", type="wechatclawbot", interaction_enabled=False,
+                              config={"identity": "stale-name", "auto_start_polling": True})
+    assert module._service_kwargs(config) == {
+        "name": "ClawBot", "identity": "stable-connection", "auto_start_polling": False, "message_ingress": None,
+    }
+    config.interaction_enabled = True
+    assert module._service_kwargs(config)["auto_start_polling"] is True
 
 
 def _create_client(**kwargs) -> ILinkClient:
@@ -48,6 +73,104 @@ def _module_config() -> SimpleNamespace:
     构造消息解析所需的渠道配置。
     """
     return SimpleNamespace(name="wechatclawbot-test", config={})
+
+
+@pytest.mark.asyncio
+async def test_clawbot_discards_poll_results_arriving_after_stop(monkeypatch):
+    """
+    连接刷新或移除请求停止轮询后，迟到响应不再更新缓存或提交入站消息。
+    """
+    bot = _create_bot()
+    bot._state["bot_token"] = "fixture"
+    update = MagicMock()
+    forward = MagicMock()
+    monkeypatch.setattr(bot, "_update_state", update)
+    monkeypatch.setattr(bot, "_forward_to_message_chain", forward)
+
+    async def poll_updates(**_kwargs):
+        """
+        模拟关闭期间完成的已经在途的远程请求。
+        """
+        bot._stop_event.set()
+        return [MagicMock()], "late-cursor", {"success": True}
+
+    monkeypatch.setattr(bot, "_build_client", lambda: SimpleNamespace(poll_updates_async=poll_updates))
+    await bot._poll_loop()
+    update.assert_not_called()
+    forward.assert_not_called()
+
+
+def test_clawbot_restarts_both_connections_after_cancelling_long_polls(tmp_path, monkeypatch):
+    """
+    模块关闭时取消两个连接的长轮询，再从迁移后的登录状态恢复入站。
+    """
+    monkeypatch.setattr(settings, "CONFIG_DIR", str(tmp_path))
+    configs = [
+        NotificationConf(id="stable-first", name="first", type="wechatclawbot", enabled=True),
+        NotificationConf(id="stable-second", name="second", type="wechatclawbot", enabled=True),
+    ]
+    monkeypatch.setattr(ServiceConfigHelper, "get_notification_configs", lambda: configs)
+    legacy_cache = FileCache(local_only=True)
+    stale_time = time.time() - 5 * 86400
+    for identity, token in (("stable-first", "fixture-first"), ("second", "fixture-second")):
+        key = WechatClawBot._build_cache_key(identity)
+        legacy_cache.set(key, json.dumps({"bot_token": token, "sync_buf": "saved-cursor"}).encode())
+        os.utime(settings.TEMP_PATH / DEFAULT_CACHE_REGION / key, (stale_time, stale_time))
+
+    started = {token: threading.Event() for token in ("fixture-first", "fixture-second")}
+    cancelled = {token: threading.Event() for token in started}
+
+    async def long_poll(client, timeout_seconds):
+        """
+        模拟只能靠取消结束的长轮询，并核对新实例加载了旧游标。
+        """
+        assert timeout_seconds == 25
+        assert client.sync_buf == "saved-cursor"
+        started[client.bot_token].set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled[client.bot_token].set()
+
+    monkeypatch.setattr(ILinkClient, "poll_updates_async", long_poll)
+
+    for _ in range(2):
+        module = WechatClawBotModule()
+        try:
+            module.init_module()
+            assert all(event.wait(3) for event in started.values())
+        finally:
+            assert module.stop()
+        assert all(event.is_set() for event in cancelled.values())
+        for event in (*started.values(), *cancelled.values()):
+            event.clear()
+        SystemUtils.clear(settings.TEMP_PATH, days=3)
+
+    assert not legacy_cache.get(WechatClawBot._build_cache_key("stable-first"))
+    assert not legacy_cache.get(WechatClawBot._build_cache_key("second"))
+
+
+def test_clawbot_login_does_not_transfer_connection_to_another_account(monkeypatch):
+    """
+    退出后仍保留绑定账号，只有原账号可以恢复同一连接。
+    """
+    bot = _create_bot()
+    monkeypatch.setattr(bot, "_save_state", lambda: None)
+    monkeypatch.setattr(ILinkClient, "get_qrcode", lambda _client: {"success": True, "qrcode": "fixture"})
+    account = "first-account"
+    monkeypatch.setattr(ILinkClient, "get_qrcode_status", lambda _client, _code: {
+        "success": True, "token": "fixture-token", "account_id": account,
+    })
+    assert bot.get_status(auto_generate_qrcode=True)["connected"]
+    assert bot.logout()["success"]
+    for account in ("other-account", ""):
+        rejected = bot.get_status(auto_generate_qrcode=True)
+        assert not rejected["success"]
+        assert "切换账号请新建连接" in rejected["message"]
+        assert not bot._state["bot_token"]
+        assert bot._state["account_id"] == "first-account"
+    account = "first-account"
+    assert bot.get_status(auto_generate_qrcode=True)["connected"]
 
 
 def test_ilink_parse_incoming_uses_seq_as_message_id_fallback():
@@ -188,12 +311,16 @@ def test_ilink_extract_updates_keeps_empty_sync_buf():
     assert len(items) == 1
 
 
-def test_ilink_poll_updates_resets_sync_buf_when_server_returns_empty_cursor():
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_poll", [False, True])
+async def test_ilink_poll_updates_resets_sync_buf_when_server_returns_empty_cursor(async_poll):
     """
     轮询收到空游标后重置本地同步状态，避免继续使用旧游标。
     """
     client = _create_client(bot_token="token", sync_buf="cursor-old")
     response = MagicMock()
+    response.is_error = False
+    response.aclose = AsyncMock()
     response.json.return_value = {
         "ret": 0,
         "get_updates_buf": "",
@@ -206,8 +333,22 @@ def test_ilink_poll_updates_resets_sync_buf_when_server_returns_empty_cursor():
         ],
     }
 
-    with patch("app.modules.wechatclawbot.wechatclawbot.RequestUtils.post", return_value=response):
-        messages, sync_buf, result = client.poll_updates()
+    if async_poll:
+        http = MagicMock()
+        request = AsyncMock(return_value=response)
+        http.__aenter__.return_value.request = request
+        with patch("app.adapters.network.http.httpx2.AsyncClient", return_value=http) as create_client:
+            messages, sync_buf, result = await client.poll_updates_async(timeout_seconds=25)
+        assert create_client.call_args.kwargs["trust_env"] is True
+        assert "transport" not in create_client.call_args.kwargs
+        assert request.call_args.args == ("post", f"{CLIENT_BASE_URL}/ilink/bot/getupdates")
+        assert request.call_args.kwargs["json"]["get_updates_buf"] == "cursor-old"
+        assert request.call_args.kwargs["timeout"] == 35
+        http.__aexit__.assert_awaited_once()
+        response.aclose.assert_awaited_once()
+    else:
+        with patch("app.modules.wechatclawbot.wechatclawbot.RequestUtils.post", return_value=response):
+            messages, sync_buf, result = client.poll_updates()
 
     assert result["success"]
     assert sync_buf == ""
@@ -361,6 +502,7 @@ def test_wechatclawbot_message_parser_deduplicates_message_id():
 
     assert first is not None
     assert first.message_id == "msg-1001"
+    assert first.conversation_type == "private"
     assert second is None
 
 

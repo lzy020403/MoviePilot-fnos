@@ -8,23 +8,22 @@ import json
 import zipfile
 from collections.abc import AsyncIterator
 from datetime import datetime
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, Literal, Optional
 from urllib.parse import urlsplit
 
 import anyio
-
-# 导入时注册 AVIF 解码器，因此保留未直接引用的依赖。
-import pillow_avif  # noqa: F401  # pylint: disable=unused-import
 from fastapi import Body, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from app.adapters.web.security.access import verify_apitoken, verify_resource_token, verify_token
 from app.api.context import get_host_runtime
 from app.api.dependencies.auth import (
+    agent_access_allowed,
     get_current_active_superuser,
     get_current_active_superuser_async,
     get_current_active_user_async,
 )
+from app.api.dependencies.notification import get_notification_template_preview_service
 from app.api.endpoints.identifier import router as system_identifiers_router
 from app.api.endpoints.module import router as module_router
 from app.api.endpoints.settings import (
@@ -46,13 +45,15 @@ from app.application.configuration import (
 from app.application.database import get_database_governance
 from app.application.image import ImageHelper
 from app.application.mediaserver import get_mediaserver_configs
-from app.application.messaging.image import verify_wechat_image_url
+from app.application.messaging.image import verify_synologychat_image_url, verify_wechat_image_url
 from app.application.messaging.message import MessageHelper
+from app.application.messaging.template.preview import NotificationTemplatePreviewService
 from app.application.network import get_configured_network_test_service
 from app.application.rules import RuleHelper
 from app.application.scheduling import get_scheduler
 from app.application.security.image import normalize_image_domain, site_image_domains
 from app.application.security.url import SecurityUtils
+from app.application.settings.service import build_setting_revision
 from app.application.site.query import get_configured_site_query_service
 
 # 站点目录由外部资源加载，静态检查无法解析其动态导出。
@@ -75,6 +76,14 @@ from app.schemas.common import JsonObject as _SchemaJsonObject
 from app.schemas.common import JsonObjectList as _SchemaJsonObjectList
 from app.schemas.common import TimeData as _SchemaTimeData
 from app.schemas.common import ValueData as _SchemaValueData
+from app.schemas.notification import NotificationTemplateKey as _SchemaNotificationTemplateKey
+from app.schemas.notification import PluginNotificationTypes as _SchemaPluginNotificationTypes
+from app.schemas.notification import TemplateContextDescription as _SchemaTemplateContextDescription
+from app.schemas.notification import TemplateContextOptions as _SchemaTemplateContextOptions
+from app.schemas.notification import TemplatePreviewRequest as _SchemaTemplatePreviewRequest
+from app.schemas.notification import TemplatePreviewResponse as _SchemaTemplatePreviewResponse
+from app.schemas.notification import TemplateTestRequest as _SchemaTemplateTestRequest
+from app.schemas.notification import TemplateTestResponse as _SchemaTemplateTestResponse
 from app.schemas.response import Response as _SchemaResponse
 from app.schemas.system import DatabaseBackupArtifactData as _SchemaDatabaseBackupArtifactData
 from app.schemas.system import DatabaseBackupVerificationData as _SchemaDatabaseBackupVerificationData
@@ -109,6 +118,7 @@ _PUBLIC_SYSTEM_CONFIG_KEYS = {
         SystemConfigKey.Directories,
         SystemConfigKey.Storages,
         SystemConfigKey.IndexerSites,
+        SystemConfigKey.MusicIndexerSites,
         SystemConfigKey.EpisodeFormatRuleTable,
         SystemConfigKey.DefaultMovieSubscribeConfig,
         SystemConfigKey.DefaultTvSubscribeConfig,
@@ -121,13 +131,15 @@ _PUBLIC_SETTINGS_KEYS = {"PLUGIN_MARKET"}
 
 def _project_public_storages(value: Any) -> list[dict[str, Any]]:
     """
-    存储配置只公开名称和类型，与 /storage/options 一致，config 中的连接配置不返回。
+    存储配置只公开实例身份、名称和类型，与 /storage/options 一致，不返回连接配置。
     """
     if not isinstance(value, list):
         return []
+    from app.application.storage import normalize_storage_configurations
+
     return [
-        {"name": item.get("name") or item["type"], "type": item["type"]}
-        for item in value
+        {"id": item["id"], "name": item.get("name") or item["type"], "type": item["type"]}
+        for item in normalize_storage_configurations(value) or []
         if isinstance(item, dict) and item.get("type")
     ]
 
@@ -141,6 +153,7 @@ async def _get_image_proxy_allowed_domains() -> set[str]:
     allowed_domains.update(await site_image_domains.get(get_configured_site_query_service()))
     image_keys = [
         "TMDB_IMAGE_DOMAIN", "MUSIC_COVER_PROXY",
+        "FANART_IMAGE_DOMAIN",
         "WALLPAPER_IMAGE_URL", "CUSTOMIZE_WALLPAPER_API_URL",
     ]
     if runtime_settings.get("BANGUMI_PROXY_ENABLE"):
@@ -442,6 +455,50 @@ async def notification_image(
 
 
 @router.get(
+    "/img/{proxy}/{token}",
+    summary="通知图片中转",
+    response_model=None,
+    response_class=Response,
+    responses={
+        200: {
+            "description": "代理图片内容",
+            "content": {
+                "image/jpeg": {"schema": {"type": "string", "format": "binary"}},
+                "image/png": {"schema": {"type": "string", "format": "binary"}},
+                "image/webp": {"schema": {"type": "string", "format": "binary"}},
+            },
+        },
+        304: {"description": "图片缓存未修改"},
+    },
+)
+async def proxy_notification_img(
+    proxy: bool,
+    token: str,
+    if_none_match: Annotated[str | None, Header()] = None,
+) -> Optional[Response]:
+    """
+    按限时凭证代理通知渠道使用的图片。
+
+    群晖 Chat 只接受路径以图片扩展名结尾、查询串不含百分号编码的 file_url，
+    因此路径里只放发送端登记过的随机标识。凭证带过期时间并可撤销，回源继续
+    走统一图片代理的域名、DNS 与图片内容校验。
+    """
+    image_id = token[:-4] if token.lower().endswith(".jpg") else token
+    source_url = verify_synologychat_image_url(image_id)
+    if not source_url:
+        raise HTTPException(status_code=404, detail="Not Found")
+    response = await fetch_image(
+        url=source_url,
+        proxy=proxy,
+        use_cache=bool(get_runtime_settings().get("GLOBAL_IMAGE_CACHE")),
+        if_none_match=if_none_match,
+    )
+    if response is None:
+        raise HTTPException(status_code=502, detail="Failed to fetch the image")
+    return response
+
+
+@router.get(
     "/global",
     summary="查询非敏感系统设置",
     response_model=_SchemaResponse[_SchemaJsonObject],
@@ -460,6 +517,7 @@ def get_global_setting(token: str) -> _SchemaResponse[dict[str, Any]]:
         include={
             "BANGUMI_PROXY_ENABLE",
             "BANGUMI_IMAGE_DOMAIN",
+            "FANART_IMAGE_DOMAIN",
             "TMDB_IMAGE_DOMAIN",
             "GLOBAL_IMAGE_CACHE",
             "WALLPAPER_ROTATION_INTERVAL",
@@ -484,7 +542,7 @@ def get_global_setting(token: str) -> _SchemaResponse[dict[str, Any]]:
     response_model=_SchemaResponse[_SchemaJsonObject],
 )
 async def get_user_global_setting(
-    _: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(get_current_active_user_async),
     runtime: HostRuntime = Depends(get_host_runtime),
 ) -> _SchemaResponse[dict[str, Any]]:
     """
@@ -497,20 +555,28 @@ async def get_user_global_setting(
         include={
             "AI_AGENT_ENABLE",
             "AI_AGENT_HIDE_ENTRY",
+            "APP_AGENT_ENABLE",
             "AI_AGENT_PET",
             "BANGUMI_PROXY_ENABLE",
             "BANGUMI_IMAGE_DOMAIN",
+            "FANART_IMAGE_DOMAIN",
             "LLM_SUPPORT_AUDIO_INPUT",
             "LLM_SUPPORT_AUDIO_OUTPUT",
             "RECOGNIZE_SOURCE",
             "SEARCH_SOURCE",
+            "APP_RESOURCE_SEARCH_ENABLE",
             "TMDB_LOCALE",
             "MUSIC_CUE_ENABLE",
+            "MUSIC_ENABLE",
             "AI_RECOMMEND_ENABLED",
         }
     )
-    # 智能助手总开关未开启，智能推荐状态强制返回False
-    if not runtime_settings.get("AI_AGENT_ENABLE"):
+    agent_enabled = bool(runtime_settings.get("AI_AGENT_ENABLE"))
+    if agent_enabled and not agent_access_allowed(current_user):
+        agent_enabled = False
+    info["AI_AGENT_ENABLE"] = agent_enabled
+    # 智能助手不可用时，智能推荐及语音能力强制返回False
+    if not agent_enabled:
         info["AI_RECOMMEND_ENABLED"] = False
         info["LLM_SUPPORT_AUDIO_INPUT"] = False
         info["LLM_SUPPORT_AUDIO_OUTPUT"] = False
@@ -940,7 +1006,7 @@ async def latest_version(
     releases = await runtime.system.releases()
     if releases:
         return _SchemaResponse(success=True, data=releases)
-    return _SchemaResponse(success=False)
+    return _SchemaResponse(success=False, message="获取 Release 列表失败，请稍后重试")
 
 
 @router.get(
@@ -1199,3 +1265,102 @@ def run_scheduler2(jobid: str, _: Annotated[str, Depends(verify_apitoken)]) -> _
 
 # 设置实现由独立模块维护，路由仍挂载到原有 system 入口。
 router.routes.extend(system_settings_router.routes)
+
+
+@router.get(
+    "/notification/template/plugin/types",
+    summary="查询声明了通知类型的插件及插件模板覆盖",
+    response_model=_SchemaResponse[_SchemaPluginNotificationTypes],
+)
+async def notification_template_plugin_types(
+    _: ApiPrincipal = Depends(get_current_active_superuser_async),
+    service: NotificationTemplatePreviewService = Depends(get_notification_template_preview_service),
+) -> _SchemaResponse[_SchemaPluginNotificationTypes]:
+    """
+    列出插件声明的通知类型、是否已有覆盖，以及插件未加载或未声明通知类型的覆盖，仅管理员可用。
+    """
+    value = get_configured_system_config().get(SystemConfigKey.NotificationTemplates)
+    return _SchemaResponse(success=True, data=service.plugin_types(value))
+
+
+@router.get(
+    "/notification/template/{template_type}/context",
+    summary="查询通知模板默认内容与固定来源名称",
+    response_model=_SchemaResponse[_SchemaTemplateContextDescription], response_model_exclude_none=True,
+)
+async def notification_template_context(
+    template_type: _SchemaNotificationTemplateKey,
+    _: ApiPrincipal = Depends(get_current_active_superuser_async),
+    service: NotificationTemplatePreviewService = Depends(get_notification_template_preview_service),
+) -> _SchemaResponse[_SchemaTemplateContextDescription]:
+    """
+    返回默认模板、公开变量、最近可用记录及完整配置修订，仅管理员可用，不渲染或发送。
+    """
+    value = get_configured_system_config().get(SystemConfigKey.NotificationTemplates)
+    data = await service.describe_with_default(template_type)
+    data.configuration = {"value": value, "revision": build_setting_revision(value)}
+    return _SchemaResponse(success=True, data=data)
+
+
+@router.get(
+    "/notification/template/{template_type}/context/options",
+    summary="分页查询通知模板真实上下文记录",
+    response_model=_SchemaResponse[_SchemaTemplateContextOptions], response_model_exclude_none=True,
+)
+async def notification_template_options(
+    template_type: _SchemaNotificationTemplateKey,
+    page: Annotated[int, Query(ge=1, description="页码，从一开始")] = 1,
+    count: Annotated[int, Query(ge=1, le=100, description="每页条数上限")] = 20,
+    media_type: Annotated[Literal["电影", "电视剧", "音乐"] | None, Query(description="媒体类型筛选；省略表示全部来源媒体类型")] = None,
+    _: ApiPrincipal = Depends(get_current_active_superuser_async),
+    service: NotificationTemplatePreviewService = Depends(get_notification_template_preview_service),
+    query: Annotated[str | None, Query(max_length=100, description="记录标题或种子名关键词")] = None,
+) -> _SchemaResponse[_SchemaTemplateContextOptions]:
+    """
+    仅查询当前场景固定来源的分页记录，不返回敏感模型或投递身份。
+    """
+    try:
+        data = await service.options(template_type, page=page, count=count, media_type=media_type, query=query)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return _SchemaResponse(success=True, data=data)
+
+
+@router.post(
+    "/notification/template/preview",
+    summary="预览完整通知模板草稿",
+    response_model=_SchemaResponse[_SchemaTemplatePreviewResponse],
+)
+async def notification_template_preview(
+    payload: _SchemaTemplatePreviewRequest,
+    _: ApiPrincipal = Depends(get_current_active_superuser_async),
+    service: NotificationTemplatePreviewService = Depends(get_notification_template_preview_service),
+) -> _SchemaResponse[_SchemaTemplatePreviewResponse]:
+    """
+    执行同一内容渲染与渠道选择，无保存和发送副作用。
+    """
+    try:
+        data = await service.preview(payload)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return _SchemaResponse(success=True, data=data)
+
+
+@router.post(
+    "/notification/template/test",
+    summary="显式试发当前通知模板草稿",
+    response_model=_SchemaResponse[_SchemaTemplateTestResponse],
+)
+async def notification_template_test(
+    payload: _SchemaTemplateTestRequest,
+    _: ApiPrincipal = Depends(get_current_active_superuser_async),
+    service: NotificationTemplatePreviewService = Depends(get_notification_template_preview_service),
+) -> _SchemaResponse[_SchemaTemplateTestResponse]:
+    """
+    重新校验草稿并调用实际通知入口，accepted 不代表所有渠道已送达。
+    """
+    try:
+        data = await service.test(payload)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return _SchemaResponse(success=True, data=data)

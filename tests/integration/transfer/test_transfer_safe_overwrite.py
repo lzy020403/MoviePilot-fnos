@@ -15,6 +15,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from app.application.storage import StorageSnapshot
 from app.application.transfer.execution import (
     TransferExecutionCommand,
     TransferExecutionLeaseLostError,
@@ -24,6 +25,8 @@ from app.application.transfer.execution import (
     build_transfer_overwrite_paths,
 )
 from app.application.transfer.workflow import (
+    TRANSFER_PLAN_CHECKPOINT_CLASSIFICATION_VERSION,
+    TRANSFER_PLAN_CHECKPOINT_VERSION,
     TransferPlanCheckpoint,
     TransferPlanItem,
     TransferPlanningInput,
@@ -34,11 +37,14 @@ from app.db.adapters.transfer.execution import TransactionalTransferExecutionRep
 from app.domain.context import MediaInfo
 from app.domain.meta.metabase import MetaBase
 from app.modules.filemanager.module import FileManagerModule
+from app.modules.filemanager.storages import alist as alist_module
+from app.modules.filemanager.storages.alist import Alist
 from app.modules.filemanager.storages.local import LocalStorage
 from app.modules.filemanager.storages.u115 import U115Pan
 from app.modules.filemanager.transhandler import TransHandler
-from app.schemas.exception import StorageQueryError
+from app.schemas.exception import StorageOperationUncertainError, StorageQueryError
 from app.schemas.file import FileItem
+from app.schemas.system import StorageConf
 from app.schemas.types import MediaType
 from tests.support.transfer.overwrite import _checkpoint, _durable_runner, _execute
 from tests.support.transfer.overwrite import repository_factory as repository_factory
@@ -262,6 +268,176 @@ def test_u115_partial_native_copy_is_isolated_instead_of_repeated(
     assert not state.deletes
 
 
+@pytest.fixture
+def openlist_filesystem(monkeypatch):
+    """
+    用临时文件和原名复制协议模拟 OpenList 接口，包括排队后的元数据延迟。
+    """
+    remote = object.__new__(Alist)
+    state = SimpleNamespace(writes=[], partial_copy=None, failure=None)
+    monkeypatch.setattr(remote, "get_conf", lambda: {"url": "http://openlist.test", "token": "token"})
+    monkeypatch.setattr(alist_module, "time", Mock(wraps=time))
+
+    def finish_copy(_seconds):
+        """
+        在等待期间模拟服务器完成之前排队的复制。
+        """
+        if state.partial_copy:
+            source, target = state.partial_copy
+            shutil.copyfile(source, target)
+            state.partial_copy = None
+
+    alist_module.time.sleep = finish_copy
+
+    def request(url, *, json):
+        """
+        在真实临时文件上执行接口副作用，并按 OpenList 格式返回元数据。
+        """
+        endpoint = url.rsplit("/", 1)[1]
+        if endpoint == "get":
+            path = Path(json["path"])
+            if not path.exists():
+                return Mock(status_code=200, **{"json.return_value": {"code": 500, "message": "object not found"}})
+            data = {
+                "name": path.name, "is_dir": path.is_dir(), "size": path.stat().st_size, "thumb": "",
+                "modified": datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(),
+            }
+            return Mock(status_code=200, **{"json.return_value": {"code": 200, "data": data}})
+        state.writes.append((endpoint, json))
+        assert not json.get("overwrite")
+        if endpoint == "mkdir":
+            Path(json["path"]).mkdir()
+        elif endpoint in ("copy", "move"):
+            name, = json["names"]
+            source = Path(json["src_dir"]) / name
+            target = Path(json["dst_dir"]) / name
+            if target.exists() or (endpoint == "move" and state.failure == "move_rejected"):
+                return Mock(status_code=200, **{"json.return_value": {"code": 403, "message": "file exists"}})
+            if endpoint == "move":
+                source.rename(target)
+            else:
+                if state.failure == "copy_unconfirmed":
+                    return None
+                target.write_bytes(b"part")
+                state.partial_copy = source, target
+        elif endpoint == "rename":
+            source = Path(json["path"])
+            target = source.with_name(json["name"])
+            assert not target.exists()
+            if source.parent.name.startswith("mp-copy-"):
+                assert source.read_bytes() == b"new-version"
+            source.rename(target)
+        else:
+            assert endpoint == "remove"
+            name, = json["names"]
+            path = Path(json["dir"]) / name
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+        return Mock(status_code=200, **{"json.return_value": {"code": 200, "data": None}})
+
+    monkeypatch.setattr(alist_module, "RequestUtils", Mock(return_value=SimpleNamespace(post_res=request)))
+    return remote, state
+
+
+@pytest.mark.parametrize(
+    ("mode", "transfer_type", "failure"),
+    [
+        ("always", "move", None),
+        ("latest", "copy", None),
+        ("latest", "move", None),
+        ("always", "move", "move_rejected"),
+        ("always", "move", "copy_unconfirmed"),
+        ("always", "move", "copy_timeout"),
+    ],
+)
+def test_openlist_overwrite_stages_same_name_before_touching_old_target(
+        tmp_path, monkeypatch, repository_factory, openlist_filesystem, mode, transfer_type, failure,
+):
+    """
+    同名覆盖先复制到独立目录，核验新副本后才改动旧目标，远端回执不明时不重新复制。
+    """
+    target = tmp_path / "library" / "Movie.2026.mkv"
+    source = tmp_path / "downloads" / target.name
+    source.parent.mkdir()
+    target.parent.mkdir()
+    source.write_bytes(b"new-version")
+    target.write_bytes(b"old-version")
+    os.utime(target, (1, 1))
+    remote, state = openlist_filesystem
+    state.failure = failure
+    if failure == "copy_timeout":
+        monkeypatch.setattr(alist_module, "OPENLIST_PRIVATE_TRANSFER_TIMEOUT_SECONDS", 0)
+    item = remote.get_item_strict(source).model_dump(mode="json")
+    checkpoint = replace(
+        _checkpoint(source, target, mode=mode, transfer_type=transfer_type),
+        planning_input=TransferPlanningInput(source_fileitem=item), target_storage="alist",
+        items=(TransferPlanItem(sequence=0, source_fileitem=item, target_storage="alist", target_path=target.as_posix()),),
+    )
+    repository = repository_factory(checkpoint)
+    handler = TransHandler()
+    monkeypatch.setattr(handler, "_TransHandler__intercept_transfer", lambda **_kwargs: (True, ""))
+
+    def execute():
+        """
+        从冻结计划及真实步骤账本执行整理，每次调用新建执行器。
+        """
+        return handler.execute_transfer_plan(
+            checkpoint, meta=MetaBase("Movie.2026.mkv"),
+            mediainfo=MediaInfo(type=MediaType.MOVIE, title="Movie", year="2026"),
+            source_oper=remote, target_oper=remote, step_runner=_durable_runner(repository, checkpoint),
+        )
+
+    if failure:
+        with pytest.raises(execution_module._TransferManualReviewRequired) as error:
+            execute()
+        if failure in ("copy_unconfirmed", "copy_timeout"):
+            assert isinstance(error.value.__cause__, StorageOperationUncertainError)
+        assert repository.get_snapshot(task_id="safe-overwrite").state is TransferExecutionState.MANUAL_REVIEW
+        with pytest.raises(TransferExecutionLeaseLostError):
+            execute()
+        assert target.read_bytes() == b"old-version"
+        assert source.read_bytes() == b"new-version"
+    else:
+        assert execute().success
+        assert execute().success
+        assert target.read_bytes() == b"new-version"
+        assert source.exists() is (transfer_type == "copy")
+
+    mkdir, copy = state.writes[:2]
+    workspace = Path(mkdir[1]["path"])
+    assert mkdir[0] == "mkdir" and workspace.parent == target.parent
+    assert copy == ("copy", {
+        "src_dir": source.parent.as_posix(), "dst_dir": workspace.as_posix(),
+        "names": [source.name], "overwrite": False,
+    })
+    operations = [operation for operation, _ in state.writes]
+    assert operations.count("copy") == 1
+    if not failure:
+        assert operations[:7] == ["mkdir", "copy", "rename", "move", "remove", "rename", "rename"]
+        assert state.writes[5][1]["path"] == target.as_posix()
+    assert not list(target.parent.glob("mp-stage-*"))
+    assert not list(target.parent.glob("mp-backup-*"))
+    assert workspace.exists() is (failure in ("copy_unconfirmed", "copy_timeout"))
+
+
+def test_openlist_copy_to_unused_name_keeps_direct_copy(tmp_path, openlist_filesystem):
+    """
+    目标目录内原名未占用时，仍用服务端复制及改名，不创建中转目录。
+    """
+    source = tmp_path / "source.mkv"
+    source.write_bytes(b"new-version")
+    dest_dir = tmp_path / "library"
+    dest_dir.mkdir()
+    remote, state = openlist_filesystem
+    item = remote.copy_item(remote.get_item_strict(source), dest_dir, "Movie.mkv")
+
+    assert item.path == (dest_dir / "Movie.mkv").as_posix()
+    assert Path(item.path).read_bytes() == source.read_bytes()
+    assert [operation for operation, _ in state.writes] == ["copy", "rename"]
+
+
 @pytest.mark.parametrize("filename", ["美人余.S01E23.mkv", "Movie.MP4", "archive.tar.gz", "Movie"])
 @pytest.mark.parametrize(
     "storage", ["u115", "115网盘Plus", "plugin-storage", "local", "alist", "alipan", "smb", "rclone"],
@@ -468,6 +644,181 @@ def test_safe_overwrite_preserves_transfer_modes(tmp_path, monkeypatch, transfer
     if transfer_type == "link":
         assert source.samefile(target)
     assert target.is_symlink() is (transfer_type == "softlink")
+
+
+@pytest.mark.parametrize(
+    "schema_version,can_rename_move,durable,fail_first_move,expected_operations",
+    [
+        (TRANSFER_PLAN_CHECKPOINT_VERSION, True, True, False, ["rename", "move", "delete"]),
+        (TRANSFER_PLAN_CHECKPOINT_VERSION, True, False, False, ["rename", "move", "delete"]),
+        (
+            TRANSFER_PLAN_CHECKPOINT_VERSION,
+            True,
+            False,
+            True,
+            ["rename", "move_failed"],
+        ),
+        (
+            TRANSFER_PLAN_CHECKPOINT_VERSION,
+            False,
+            True,
+            False,
+            ["copy", "rename", "rename", "delete", "delete"],
+        ),
+        (
+            TRANSFER_PLAN_CHECKPOINT_CLASSIFICATION_VERSION,
+            True,
+            True,
+            False,
+            ["copy", "rename", "rename", "delete", "delete"],
+        ),
+    ],
+)
+@pytest.mark.parametrize("storage_reference", ["smb", "nas-primary"])
+def test_smb_overwrite_uses_same_share_rename_and_preserves_legacy_steps(
+        tmp_path, monkeypatch, repository_factory, schema_version,
+        can_rename_move, durable, fail_first_move, expected_operations, storage_reference,
+):
+    """
+    新版同共享 move 先备份再原生改名，失败保留源与备份，旧检查点仍沿用原步骤身份。
+    """
+    source = tmp_path / "downloads" / "source.mkv"
+    target = tmp_path / "library" / "Movie.2026.mkv"
+    source.parent.mkdir()
+    target.parent.mkdir()
+    source.write_bytes(b"new-version")
+    target.write_bytes(b"old-version")
+    file_ids = {source.as_posix(): "source-id", target.as_posix(): "old-target-id"}
+    operations: list[str] = []
+    move_failures = int(fail_first_move)
+
+    def query(path):
+        """
+        返回带稳定文件标识的 SMB 模拟文件项。
+        """
+        path = Path(path)
+        fileid = file_ids.get(path.as_posix())
+        if fileid is None:
+            return None
+        return FileItem(
+            storage=storage_reference, path=path.as_posix(), name=path.name, basename=path.stem,
+            type="file", size=path.stat().st_size, extension=path.suffix.lstrip("."),
+            modify_time=100, fileid=fileid,
+        )
+
+    def move(fileitem, directory, name):
+        """
+        模拟同共享服务端改名，并保留原文件标识。
+        """
+        nonlocal move_failures
+        if move_failures:
+            move_failures -= 1
+            operations.append("move_failed")
+            return False
+        origin = Path(fileitem.path)
+        destination = directory / name
+        origin.rename(destination)
+        file_ids[destination.as_posix()] = file_ids.pop(origin.as_posix())
+        operations.append("move")
+        return True
+
+    def copy(fileitem, directory, name):
+        """
+        模拟存储内复制，保留源并为新副本分配独立标识。
+        """
+        origin = Path(fileitem.path)
+        destination = directory / name
+        destination.write_bytes(origin.read_bytes())
+        file_ids[destination.as_posix()] = "staged-copy-id"
+        operations.append("copy")
+        return True
+
+    def rename(fileitem, name):
+        """
+        模拟存储内重命名并跟随路径更新文件标识。
+        """
+        origin = Path(fileitem.path)
+        destination = origin.with_name(name)
+        origin.rename(destination)
+        file_ids[destination.as_posix()] = file_ids.pop(origin.as_posix())
+        operations.append("rename")
+        return True
+
+    def delete(fileitem):
+        """
+        删除已严格核对的 SMB 模拟文件。
+        """
+        path = Path(fileitem.path)
+        path.unlink()
+        del file_ids[path.as_posix()]
+        operations.append("delete")
+        return True
+
+    storage = SimpleNamespace(
+        get_item_strict=query,
+        get_item=query,
+        get_folder=lambda path: FileItem(storage=storage_reference, type="dir", path=Path(path).as_posix()),
+        is_support_transtype=lambda _transfer_type: True,
+        move=move,
+        copy=copy,
+        rename=rename,
+        delete=delete,
+        supports_rename_move=lambda _source, _target: can_rename_move,
+    )
+    source_item = query(source).model_dump(mode="json")
+    checkpoint = replace(
+        _checkpoint(source, target, transfer_type="move"),
+        planning_input=TransferPlanningInput(source_fileitem=source_item, options=(
+            {"_storage_identity": StorageSnapshot([StorageConf(id=storage_reference, type="smb")]).to_payload()}
+            if storage_reference != "smb" else {}
+        )),
+        target_storage=storage_reference,
+        items=(TransferPlanItem(
+            sequence=0, source_fileitem=source_item,
+            target_storage=storage_reference, target_path=target.as_posix(),
+        ),),
+        schema_version=schema_version,
+    )
+    repository = repository_factory(checkpoint) if durable else None
+    handler = TransHandler()
+    monkeypatch.setattr(handler, "_TransHandler__intercept_transfer", lambda **_kwargs: (True, ""))
+
+    if fail_first_move:
+        result = handler.execute_transfer_plan(
+            checkpoint,
+            meta=MetaBase("Movie.2026.mkv"),
+            mediainfo=MediaInfo(type=MediaType.MOVIE, title="Movie", year="2026"),
+            source_oper=storage,
+            target_oper=storage,
+        )
+        assert not result.success
+        assert source.read_bytes() == b"new-version"
+        assert not target.exists()
+        assert next(target.parent.glob("mp-backup-*")).read_bytes() == b"old-version"
+        attempts = 0
+    else:
+        attempts = 2 if durable else 1
+    for _ in range(attempts):
+        result = handler.execute_transfer_plan(
+            checkpoint,
+            meta=MetaBase("Movie.2026.mkv"),
+            mediainfo=MediaInfo(type=MediaType.MOVIE, title="Movie", year="2026"),
+            source_oper=storage,
+            target_oper=storage,
+            step_runner=_durable_runner(repository, checkpoint) if durable else None,
+        )
+        assert result.success
+
+    if fail_first_move:
+        assert not result.success
+        assert source.read_bytes() == b"new-version"
+        assert not target.exists()
+        assert next(target.parent.glob("mp-backup-*")).read_bytes() == b"old-version"
+    else:
+        assert target.read_bytes() == b"new-version"
+        assert not source.exists()
+        assert not list(target.parent.glob("mp-*"))
+    assert operations == expected_operations
 
 
 @pytest.mark.parametrize("mode", ["never", "size", "always", "latest"])

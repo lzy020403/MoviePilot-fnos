@@ -57,7 +57,7 @@ def _isolate(monkeypatch, pool, refresh_site):
     """
     clock = SimpleNamespace(now=NOW)
     torrents = SimpleNamespace(refresh_indexers=lambda _sites: SITES, refresh_site=refresh_site,
-                               get_torrents=lambda: {"site1.example": [], "site2.example": []})
+                               iter_cached_sites=lambda *, domains: ((domain, []) for domain in sorted(domains)))
     monkeypatch.setattr(poll_module, "TorrentsChain", lambda: torrents)
     monkeypatch.setattr(poll_module, "ThreadHelper", lambda: pool)
     monkeypatch.setattr(poll_module, "datetime", SimpleNamespace(now=lambda _tz: clock.now))
@@ -233,8 +233,10 @@ def test_only_scheduled_spider_uses_due_plan(monkeypatch, scheduled, mode, uses_
     monkeypatch.setattr(refresh_module, "get_scheduler_runtime_config", lambda: SimpleNamespace(timezone="Asia/Shanghai"))
     owner.refresh(scheduled=scheduled)
     assert poll.return_value.run.called is uses_plan
-    assert torrents.refresh.called is not uses_plan
+    assert torrents.refresh_for_match.called is not uses_plan
     assert owner.match.called is not uses_plan
+    if not uses_plan:
+        assert owner.match.call_args.args[0] is torrents.refresh_for_match.return_value
 
 
 def test_failed_match_is_recovered_from_cache_without_refetching(monkeypatch):
@@ -359,3 +361,23 @@ async def test_async_refresh_cancellation_retains_real_work_owner(monkeypatch):
     finally:
         release.set()
         await registry.shutdown()
+
+
+def test_scheduled_music_entry_only_requested_on_subscribed_sites(monkeypatch):
+    """
+    定时刷新在同一批站点中仅为有音乐订阅的站点追加专用入口。
+    """
+    def scoped_sites(*, music_sites):
+        """
+        模拟影视和音乐各占一个站点的订阅快照。
+        """
+        music_sites.add(2)
+        return [1, 2]
+
+    owner = _owner()
+    owner.get_subscribed_sites = scoped_sites
+    fetch = Mock(side_effect=_result)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        _isolate(monkeypatch, workers, fetch)
+        SubscriptionRefreshPoll(owner, RefreshPolicy()).run()
+    assert {call.args[0]["id"]: call.args[2] for call in fetch.call_args_list} == {1: False, 2: True}

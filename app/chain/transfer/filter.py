@@ -41,6 +41,7 @@ from app.domain.music import (
     music_track_title_is_weak,
     music_version_matches,
 )
+from app.runtime.features import media_enabled, music_enabled
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
 from app.schemas.file import FileItem
@@ -144,17 +145,25 @@ class _MusicFileFilterBase(_TransferOwnerBase):
     def _transfer_validation_error(cls, task: TransferTask) -> Optional[str]:
         """
         在产生文件副作用前拒绝损坏音乐结构或未满足的分类要求。
+
+        音乐分类子目录与目录规划使用同一解析逻辑，允许策略中配置的默认分类。
+
+        :param task: 已准备媒体信息和目标目录的整理任务
+        :return: 阻止本次整理的原因，通过校验时返回 None
         """
         if isinstance(task.meta, MetaMusic) and task.meta.organization_error:
             return task.meta.organization_error
-        if isinstance(task.mediainfo, MusicInfo):
-            recognition = task.mediainfo.raw_data.get("recognition")
+        media = task.mediainfo
+        if isinstance(media, MusicInfo):
+            recognition = media.raw_data.get("recognition")
             if isinstance(recognition, dict) and recognition.get("status") in BLOCKING_MUSIC_RECOGNITION_STATES:
                 return str(recognition.get("message") or "音乐识别尚需确认，请重新预览或手动选择专辑")
-        if not (cls._requires_automatic_category(task) and task.mediainfo and not task.mediainfo.category):
+        if not (cls._requires_automatic_category(task) and media and not media.category):
+            return None
+        if media.type == MediaType.MUSIC and DirectoryHelper().resolve_media_category(media).usable:
             return None
         return (
-            "TMDB 信息未匹配到媒体分类，无法按媒体类别整理" if task.mediainfo.tmdb_id
+            "TMDB 信息未匹配到媒体分类，无法按媒体类别整理" if media.tmdb_id
             else "媒体识别结果未匹配到媒体分类，无法按媒体类别整理"
         )
 
@@ -257,6 +266,8 @@ class _MusicFileFilterBase(_TransferOwnerBase):
         """
         判断是否为主要媒体文件
         """
+        if not media_enabled(mtype) or (not music_enabled() and self._is_audio_file(fileitem)):
+            return False
         if mtype == MediaType.MUSIC:
             if fileitem.type != "file" or not fileitem.extension:
                 return False
@@ -709,6 +720,7 @@ class FileFilterMixin(_TransferOwnerBase):
         file_info.artist_ids = list(saved_info.artist_ids)
         file_info.album_id = saved_info.album_id
         file_info.album_type = saved_info.album_type
+        file_info.secondary_types = list(saved_info.secondary_types)
         file_info.release_date = saved_info.release_date
         file_info.cover_url = saved_info.cover_url
         file_info.lyrics = saved_info.lyrics
@@ -859,6 +871,7 @@ class FileFilterMixin(_TransferOwnerBase):
                 task.fileitem.path,
                 storage=task.fileitem.storage,
                 transfer_history_oper=transferhis,
+                **({"storage_aliases": task.storage_aliases} if len(task.storage_aliases) > 1 else {}),
             )
         except Exception as err:
             logger.error(f"查询整理历史失败: {task.fileitem.path} - {err}")

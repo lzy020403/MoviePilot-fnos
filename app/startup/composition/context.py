@@ -25,6 +25,7 @@ from app.application.messaging.chat import (
 )
 from app.application.outbox import AsyncOutboxDispatchStore, AsyncOutboxStager
 from app.application.rules import AsyncRuleGroupMutationService, SyncRuleGroupMutationService
+from app.application.security.mcpkey import McpKeyScopeFactory
 from app.application.security.widget import WidgetScopeFactory
 from app.application.site.contract import SiteRepository
 from app.application.site.mutation import SyncSiteReferenceMutationService
@@ -35,6 +36,7 @@ from app.application.subscription.contract import (
     SubscriptionSnapshot,
     SubscriptionStagingPort,
 )
+from app.application.subscription.ownership import SubscriptionOwnerRepository
 from app.application.subscription.write import (
     AsyncSubscriptionOutboxStager,
     SubscriptionBatchWritePort,
@@ -49,6 +51,7 @@ from app.runtime.tasks import TaskRegistry
 from app.schemas.types import MediaSource
 
 if TYPE_CHECKING:
+    from app.application.mediaserverfavorite import MediaServerFavoriteScopeFactory
     from app.application.messaging.message import MessageHelper, MessageQueueManager
 
 
@@ -354,6 +357,7 @@ class AuthenticationRuntime:
     :param system_config: 构造独立系统配置访问端口的工厂
     :param passkey: 构造独立通行密钥访问端口的工厂
     :param widget_scope: 创建小组件授权的独占短事务；为空时不提供该能力
+    :param mcp_key_scope: 创建用户个人 MCP API 密钥授权的独占短事务；为空时不提供该能力
     """
 
     user_repository: RepositoryFactory
@@ -362,6 +366,7 @@ class AuthenticationRuntime:
     system_config: StandaloneRepositoryFactory
     passkey: StandaloneRepositoryFactory
     widget_scope: WidgetScopeFactory | None = None
+    mcp_key_scope: McpKeyScopeFactory | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -391,6 +396,8 @@ class HistoryRuntime:
     :param transfer_execution_repository: 整理执行状态仓储
     :param registration_scope: 外部登记的独立短事务工厂
     :param registration_local_entry: 外部登记的本地非跟随文件证明
+    :param annual_report_repository: 构造年度报告异步只读仓储的工厂
+    :param media_server_favorite_scope: 创建媒体服务器收藏独占短事务的工厂；为空时不开放
     """
 
     download_repository: RepositoryFactory
@@ -400,6 +407,8 @@ class HistoryRuntime:
     transfer_execution_repository: TransferExecutionRepository
     registration_scope: RegistrationScopeFactory
     registration_local_entry: LocalEntryProbe
+    annual_report_repository: RepositoryFactory | None = None
+    media_server_favorite_scope: MediaServerFavoriteScopeFactory | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -462,6 +471,7 @@ class SubscriptionRuntime:
     site_reference_mutation_scope: Callable[[], AbstractContextManager[SyncSiteReferenceMutationService]]
     execution_status_repository: SubscriptionExecutionStatusRepositoryFactory | None = None
     search_repository: object | None = None
+    ownership_repository: Callable[[object], SubscriptionOwnerRepository] | None = None
     activity_repository: SubscriptionActivityRepository | None = None
 
 

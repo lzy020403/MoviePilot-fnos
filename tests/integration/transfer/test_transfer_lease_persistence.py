@@ -903,6 +903,40 @@ def _replacement_snapshot(
         }
 
 
+@pytest.mark.parametrize("blocker", [None, "lease", "history", "canonical_lease"])
+def test_manual_instance_admission_replaces_only_inactive_legacy_task_atomically(repository_factory, blocker):
+    """
+    首实例手动重整沿用租约及历史保护，后续失败必须回滚已暂删的旧类型任务。
+    """
+    repository = repository_factory()
+    path = "/downloads/legacy-instance.mkv"
+    old_input = replace(_planning_input(path), source_fileitem={"storage": "smb", "path": path, "plugin": None})
+    old = repository.admit(storage="smb", src_path=path, planning_input=old_input)
+    fresh_input = replace(old_input, source_fileitem={**old_input.source_fileitem, "storage": "nas-home"})
+    if blocker == "lease":
+        assert repository.claim_task(task_id=old.task_id, owner_id="old-worker", lease_seconds=3600)
+    elif blocker == "history":
+        with repository._session_factory() as session:
+            session.add(TransferHistory(transfer_task_id=old.task_id, src=path, src_storage="smb", status=False))
+            session.commit()
+    elif blocker == "canonical_lease":
+        active = repository.admit(storage="nas-home", src_path=path, planning_input=fresh_input)
+        assert repository.claim_task(task_id=active.task_id, owner_id="new-worker", lease_seconds=3600)
+    before = _replacement_snapshot(repository)
+    if blocker:
+        with pytest.raises(TransferAdmissionConflictError, match="活动整理任务或关联整理历史"):
+            repository.admit(storage="nas-home", src_path=path, planning_input=fresh_input,
+                             replace_inactive=True, legacy_storages=("smb", "nas-home", "smb"))
+        assert _replacement_snapshot(repository) == before
+    else:
+        fresh = repository.admit(storage="nas-home", src_path=path, planning_input=fresh_input,
+                                 replace_inactive=True, legacy_storages=("smb", "nas-home", "smb"))
+        assert fresh.task_id != old.task_id
+        assert fresh.planning_input.to_payload() == fresh_input.to_payload()
+        assert repository.get_task_id_by_identity(storage="smb", src_path=path) is None
+        assert repository.get_task_id_by_identity(storage="nas-home", src_path=path) == fresh.task_id
+
+
 @pytest.mark.parametrize("planned", [False, True])
 def test_manual_admission_replaces_expired_unstarted_task_and_can_plan(
         repository_factory,
@@ -1233,3 +1267,90 @@ def test_manual_replacement_rolls_back_old_task_if_new_admission_fails(
             planning_input=_manual_planning_input(path), replace_inactive=True,
         )
     assert _replacement_snapshot(repository) == before
+
+
+def test_heartbeat_batch_renews_owned_leases_in_single_transaction_and_fences_stale(
+        repository_factory,
+        lease_clock,
+        monkeypatch,
+) -> None:
+    """
+    批量续租应在单次短事务内续期当前拥有者的有效任务，并过滤过期、他主与无效令牌。
+    """
+    repository = repository_factory()
+    first = _admit(repository, "/downloads/batch-hb-1.mkv")
+    second = _admit(repository, "/downloads/batch-hb-2.mkv")
+    other = _admit(repository, "/downloads/batch-hb-3.mkv")
+    expired = _admit(repository, "/downloads/batch-hb-4.mkv")
+
+    first_claim = repository.claim_task(task_id=first.task_id, owner_id="worker-a", lease_seconds=60)
+    second_claim = repository.claim_task(task_id=second.task_id, owner_id="worker-a", lease_seconds=60)
+    other_claim = repository.claim_task(task_id=other.task_id, owner_id="worker-b", lease_seconds=60)
+    expired_claim = repository.claim_task(task_id=expired.task_id, owner_id="worker-a", lease_seconds=10)
+    assert first_claim and second_claim and other_claim and expired_claim
+
+    lease_clock["now"] += timedelta(seconds=20)
+    assert repository.heartbeat_batch(owner_id="worker-a", leases={}, lease_seconds=60) == set()
+    with repository._session_factory() as session:  # noqa: SLF001
+        assert TransferPending.heartbeat_batch(
+            session,
+            owner_id="",
+            leases=[(first.task_id, first_claim.lease_token or "")],
+            now_time="2026-08-27 10:00:20.000000",
+            lease_expires_at="2026-08-27 10:02:20.000000",
+        ) == set()
+        assert TransferPending.heartbeat_batch(
+            session,
+            owner_id="worker-a",
+            leases=[("", "token")],
+            now_time="2026-08-27 10:00:20.000000",
+            lease_expires_at="2026-08-27 10:02:20.000000",
+        ) == set()
+
+    sessions_opened = 0
+    real_session_factory = repository._session_factory  # noqa: SLF001
+
+    def counting_factory():
+        """
+        记录批量续租打开的独立会话数，验证多任务合并为单次事务。
+        """
+        nonlocal sessions_opened
+        sessions_opened += 1
+        return real_session_factory()
+
+    monkeypatch.setattr(repository, "_session_factory", counting_factory)
+    renewed = repository.heartbeat_batch(
+        owner_id="worker-a",
+        leases={
+            first.task_id: first_claim.lease_token or "",
+            second.task_id: second_claim.lease_token or "",
+            other.task_id: other_claim.lease_token or "",
+            expired.task_id: expired_claim.lease_token or "",
+            "missing-task": "wrong-token",
+            "": "blank-key",
+        },
+        lease_seconds=120,
+    )
+
+    assert sessions_opened == 1
+    assert renewed == {first.task_id, second.task_id}
+
+    monkeypatch.setattr(repository, "_session_factory", real_session_factory)
+    assert _pending_snapshot(repository, first.task_id)["lease_expires_at"] == "2026-08-27 10:02:20.000000"
+    assert _pending_snapshot(repository, second.task_id)["lease_expires_at"] == "2026-08-27 10:02:20.000000"
+    assert _pending_snapshot(repository, other.task_id)["lease_expires_at"] == "2026-08-27 10:01:00.000000"
+    assert _pending_snapshot(repository, expired.task_id)["lease_expires_at"] == "2026-08-27 10:00:10.000000"
+
+    def fail_stage(_oper, **_kwargs):
+        """
+        模拟数据库写入异常以验证批量续租回滚路径。
+        """
+        raise RuntimeError("sqlite busy")
+
+    monkeypatch.setattr(TransferPendingOper, "stage_heartbeat_batch", fail_stage)
+    with pytest.raises(RuntimeError, match="sqlite busy"):
+        repository.heartbeat_batch(
+            owner_id="worker-a",
+            leases={first.task_id: first_claim.lease_token or ""},
+            lease_seconds=120,
+        )

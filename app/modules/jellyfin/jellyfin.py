@@ -4,18 +4,23 @@ Jellyfin 媒体服务器客户端，负责内容查询、图片、刷新及 Webh
 
 import hashlib
 import json
+import os
 import posixpath
+from collections.abc import Iterable
+from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Tuple, Union
 
 from requests import Response
 
 from app.adapters.network.http import RequestUtils
-from app.application.mediaserver import MediaServerIdentityHelper, format_emby_family_item
+from app.application.mediaserver import MediaServerBrowseName, MediaServerIdentityHelper, format_emby_family_item
 from app.foundation.url import UrlUtils
 from app.modules._base.embybrowse import (
     EmbyBrowseConfig,
     emby_browse_items,
+    emby_browse_names,
     emby_build_auth_headers,
+    emby_chapter_image_url,
     emby_filter_options,
     emby_item_detail,
     emby_prepare_playback_session,
@@ -40,6 +45,9 @@ from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
 from app.schemas.dashboard import Statistic as _SchemaStatistic
 from app.schemas.mediaserver import (
+    MediaServerBrowseIndexQuery as _SchemaMediaServerBrowseIndexQuery,
+)
+from app.schemas.mediaserver import (
     MediaServerBrowseItem as _SchemaMediaServerBrowseItem,
 )
 from app.schemas.mediaserver import (
@@ -55,6 +63,7 @@ from app.schemas.mediaserver import (
 )
 from app.schemas.mediaserver import MediaServerLibrary as _SchemaMediaServerLibrary
 from app.schemas.mediaserver import MediaServerPlayItem as _SchemaMediaServerPlayItem
+from app.schemas.mediaserver import RefreshMediaItem as _SchemaRefreshMediaItem
 from app.schemas.mediaserver import WebhookEventInfo as _SchemaWebhookEventInfo
 from app.schemas.types import MediaSource, MediaType
 
@@ -66,6 +75,44 @@ def _optional_text(value: object) -> Optional[str]:
     if value is None or isinstance(value, str):
         return value
     raise TypeError("Jellyfin 文本字段格式错误")
+
+
+def _normalize_jellyfin_path(value: object) -> str:
+    """
+    规范化本地与服务端路径用于比较：统一分隔符、去除尾部斜杠，Windows 下忽略大小写。
+
+    MoviePilot 与 Jellyfin 可能处于不同的路径命名空间（容器挂载），这里不做解析或存在性校验，
+    只做字符串层面的归一化；跨命名空间的路径只能由标题/年份兜底定位。
+    """
+    text = str(value).replace("\\", "/").rstrip("/")
+    if os.name == "nt":
+        text = text.casefold()
+    return text
+
+
+def _path_looks_like_file(value: str) -> bool:
+    """
+    判断路径是否更像媒体文件而不是目录，用于决定精确匹配还是目录范围匹配。
+    """
+    return bool(Path(value).suffix)
+
+
+def _jellyfin_item_paths(item: dict[str, Any]) -> List[str]:
+    """
+    读取条目及其多版本媒体源的规范化路径，供按路径定位时匹配非主版本文件。
+    """
+    raw_paths = [item.get("Path")]
+    raw_paths.extend(
+        source.get("Path")
+        for source in (item.get("MediaSources") or [])
+        if isinstance(source, dict)
+    )
+    paths: List[str] = []
+    for raw_path in raw_paths:
+        text = _optional_text(raw_path)
+        if text:
+            paths.append(_normalize_jellyfin_path(text))
+    return paths
 
 
 def _user_id(value: object) -> Optional[Union[str, int]]:
@@ -87,18 +134,23 @@ class Jellyfin:
     _playhost: Optional[str] = None
     _sync_libraries: List[str] = []
     user: Optional[Union[str, int]] = None
+    # 扫描任务运行期间跳过的整库扫描，待任务空闲后补刷一次。
+    _pending_library_refresh = False
+    _pending_library_refresh_attempts = 0
+    _PENDING_LIBRARY_REFRESH_MAX_ATTEMPTS = 3
     # 删除后无法反查条目；缓存按服务器隔离，并限制容量和存活时间。
     _webhook_paths = MemoryBackend(maxsize=10000, ttl=30 * 24 * 60 * 60)
     _webhook_path_region = "jellyfin.webhook.paths"
 
     def __init__(self, host: Optional[str] = None, apikey: Optional[str] = None, play_host: Optional[str] = None,
-                 sync_libraries: Optional[list[str]] = None, **kwargs: object) -> None:
+                 username: Optional[str] = None, sync_libraries: Optional[list[str]] = None, **kwargs: object) -> None:
         """
         保存服务配置，并查询用户、服务器身份及必要的媒体库路径。
 
         :param host: 服务根地址，缺少时不初始化连接
         :param apikey: 服务 API 密钥，缺少时不初始化连接
         :param play_host: 外网访问地址，用于播放跳转和远程图片链接
+        :param username: 媒体服务器设置中指定的默认查询用户名；按绑定账号 -> 登录用户名 -> 指定用户名 -> 管理员依次回退
         :param sync_libraries: 允许同步的媒体库标识列表；空列表不限制，具体筛选由各查询接口处理
         :param kwargs: 兼容通用服务配置的额外参数，当前不读取
         """
@@ -112,6 +164,7 @@ class Jellyfin:
         if self._playhost:
             self._playhost = UrlUtils.standardize_base_url(self._playhost)
         self._apikey = apikey
+        self._username = username
         self.user = self.get_user(get_runtime_setting('SUPERUSER'))
         self.serverid = self.get_server_id()
         self._sync_libraries = sync_libraries or []
@@ -215,25 +268,65 @@ class Jellyfin:
             logger.error("连接Library/VirtualFolders 出错：" + str(e))
             return []
 
-    def __get_jellyfin_librarys(self, username: Optional[str] = None) -> Optional[List[dict[str, Any]]]:
+    def _resolve_user_request(
+        self,
+        username: Optional[str] = None,
+        *,
+        user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
+    ) -> tuple[Optional[Union[str, int]], Optional[RequestUtils], Optional[str]]:
+        """
+        解析用户范围查询所需的用户标识、请求工具和访问令牌。
+
+        显式传入绑定令牌时严格通过该令牌识别用户，失败禁止回退配置账号或管理员；
+        未绑定时沿用用户名匹配并回退实例默认用户。
+
+        :param username: 可选用户名；绑定模式下用于旧服务端兼容匹配
+        :param user_token: 可选当前用户绑定的访问令牌
+        :param remote_user_id: 可选已持久化的远端用户标识，优先免除 Users/Me 探测
+        :return: ``(用户标识, 请求工具, 生效令牌)``；无法确认有效身份时为全 None
+        """
+        user: Optional[Union[str, int]]
+        if user_token:
+            if not self._host:
+                return None, None, None
+            headers = emby_build_auth_headers(user_token, server_type="jellyfin")
+            request = RequestUtils(headers=headers, timeout=15)
+            user = emby_bound_user_id(
+                request, self._host, user_token, username=username, user_id=remote_user_id,
+            )
+            if not user:
+                return None, None, None
+            return user, request, user_token
+        if not self._host or not self._apikey:
+            return None, None, None
+        user = self.get_user(username) if username else self.user
+        if not user:
+            return None, None, None
+        return user, self._request(), self._apikey
+
+    def __get_jellyfin_librarys(
+        self,
+        username: Optional[str] = None,
+        *,
+        user: Optional[Union[str, int]] = None,
+        request: Optional[RequestUtils] = None,
+        api_key: Optional[str] = None,
+    ) -> Optional[List[dict[str, Any]]]:
         """
         获取Jellyfin媒体库的信息。
         """
-        if not self._host or not self._apikey:
-            return None
-        if username:
-            user = self.get_user(username)
-        else:
-            user = self.user
-        if not user:
+        if user is None or request is None or not api_key:
+            user, request, api_key = self._resolve_user_request(username)
+        if not self._host or not user or not request or not api_key:
             return None
         # 使用标准库路径拼接结合统一 URL 规整，避免 host 尾部斜杠缺失导致的寻址偏移。
         url = UrlUtils.combine_url(self._host, posixpath.join("Users", str(user), "Views"))
         if not url:
             return None
-        params = {"api_key": self._apikey}
+        params = {"api_key": api_key}
         try:
-            res = self._request().get_res(url, params)
+            res = request.get_res(url, params)
             if res:
                 items = res.json().get("Items")
                 return items if isinstance(items, list) else None
@@ -250,18 +343,27 @@ class Jellyfin:
         hidden: Optional[bool] = False,
         *,
         query: Optional[MediaServerQueryOptions] = None,
+        user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerLibrary]]:
         """
         读取用户可见媒体库，并转换为统一媒体库模型。
 
+        合集库按 BoxSet 统计数量，并使用 Jellyfin 的合集专属跳转路由。
+
         :param username: 用于限定可见内容的用户名，省略时使用当前实例的查询用户
         :param hidden: 是否隐藏未选入同步范围的媒体库；默认返回全部可见库
         :param query: 可选查询内容投影，省略时保留原有请求和返回内容
+        :param user_token: 可选当前用户绑定的访问令牌，显式指定时禁止回退配置账号
+        :param remote_user_id: 可选已持久化的远端用户标识
         :return: 媒体库列表；配置不完整、用户不可用或查询失败时返回 None
         """
-        if not self._host or not self._apikey:
+        user, request, api_key = self._resolve_user_request(
+            username, user_token=user_token, remote_user_id=remote_user_id,
+        )
+        if not user or not request or not api_key:
             return None
-        source_libraries = self.__get_jellyfin_librarys(username)
+        source_libraries = self.__get_jellyfin_librarys(user=user, request=request, api_key=api_key)
         if source_libraries is None:
             return None
         options = query or MediaServerQueryOptions()
@@ -284,15 +386,12 @@ class Jellyfin:
                 library_type = MediaType.MUSIC.value
                 link = f"{self._playhost or self._host}web/index.html#!/music.html?topParentId={library.get('Id')}"
             elif library.get("CollectionType") in ("boxsets", "books", "playlists"):
-                library_type = MediaType.UNKNOWN.value
                 collection_type = library.get("CollectionType")
+                library_type = "合集" if collection_type == "boxsets" else MediaType.UNKNOWN.value
                 link = (
                     f"{self._playhost or self._host}web/index.html#!/{collection_type}"
                     f"?topParentId={library.get('Id')}&collectionType={collection_type}"
                 )
-            elif library.get("CollectionType") == "boxsets":
-                library_type = "合集"
-                link = f"{self._playhost or self._host}web/index.html#!/library.html?topParentId={library.get('Id')}"
             elif library.get("CollectionType") in ("homevideos", "livetv"):
                 library_type = MediaType.UNKNOWN.value
                 link = (
@@ -326,6 +425,8 @@ class Jellyfin:
                             if library_type == MediaType.MUSIC.value
                             else ("BoxSet" if library_type == "合集" else "Movie,Series")
                         ),
+                        user_id=user if user_token else None,
+                        user_token=user_token,
                     )
                     if options.includes(MediaServerField.COUNTS)
                     else None,
@@ -363,9 +464,10 @@ class Jellyfin:
         """
         选择用于查询可见媒体内容的用户。
 
-        管理员优先选择可访问全部媒体库的账号；否则选择显式可访问媒体库最多的管理员。
+        优先匹配指定用户名（登录用户），其次匹配媒体服务器配置用户名，最后回退管理员；
+        管理员优先选择可访问全部媒体库的账号，否则选择显式可访问媒体库最多的管理员。
 
-        :param user_name: 优先匹配的用户名；未匹配到时改选管理员
+        :param user_name: 优先匹配的用户名；未匹配到时回退配置用户名再回退管理员
         :return: 选中的用户标识；无可用用户或请求失败时返回 None
         """
         if not self._host or not self._apikey:
@@ -378,14 +480,18 @@ class Jellyfin:
             res = self._request().get_res(url, params)
             if res:
                 users = res.json()
-                # 先查询是否有与当前用户名称匹配的
-                if user_name:
+                configured_username = getattr(self, "_username", None)
+                candidate_usernames: list[str] = []
+                for candidate in (user_name, configured_username):
+                    if candidate and candidate not in candidate_usernames:
+                        candidate_usernames.append(candidate)
+                for candidate in candidate_usernames:
                     for user in users:
-                        if user.get("Name") == user_name:
+                        if user.get("Name") == candidate:
                             return _user_id(user.get("Id"))
-                if user_name:
+                if candidate_usernames:
                     logger.warning(
-                        f"未找到指定的 Jellyfin 用户账号 {user_name}，"
+                        f"未找到指定的 Jellyfin 用户账号 {' / '.join(candidate_usernames)}，"
                         "将回退选择可用的超级管理员账号！"
                     )
                 # 查询管理员，优先选择同时具备全库访问能力的账号，再回退到普通管理员。
@@ -420,13 +526,15 @@ class Jellyfin:
             logger.error("连接Users出错：" + str(e))
         return None
 
-    def authenticate(self, username: str, password: str) -> Optional[str]:
+    def authenticate_with_identity(
+        self, username: str, password: str
+    ) -> Optional[tuple[str, Optional[str]]]:
         """
-        向媒体服务器验证指定用户的密码。
+        向媒体服务器验证指定用户凭据（允许无密码账号），并返回访问令牌与远端用户标识。
 
         :param username: 待认证的用户名
-        :param password: 待认证的密码
-        :return: 成功时返回访问令牌；配置不完整或认证失败时返回 None
+        :param password: 待认证的密码，无密码用户可为空字符串
+        :return: 成功时返回 ``(访问令牌, 远端用户ID)``；配置不完整或认证失败时返回 None
         """
         if not self._host or not self._apikey:
             return None
@@ -448,19 +556,38 @@ class Jellyfin:
                 url=url,
                 data=json.dumps({
                     "Username": username,
-                    "Pw": password
+                    "Pw": password or ""
                 })
             )
             if res:
-                auth_token = res.json().get("AccessToken")
+                payload = res.json()
+                auth_token = _optional_text(payload.get("AccessToken")) if isinstance(payload, dict) else None
                 if auth_token:
+                    user_info = payload.get("User") if isinstance(payload, dict) else None
+                    raw_uid = user_info.get("Id") if isinstance(user_info, dict) else None
+                    remote_uid = (
+                        str(raw_uid).strip()
+                        if isinstance(raw_uid, (str, int)) and not isinstance(raw_uid, bool) and str(raw_uid).strip()
+                        else None
+                    )
                     logger.info(f"用户 {username} Jellyfin认证成功")
-                    return _optional_text(auth_token)
+                    return auth_token, remote_uid
             else:
                 logger.error("Users/AuthenticateByName 未获取到返回数据")
         except Exception as e:
             logger.error("连接Users/AuthenticateByName出错：" + str(e))
         return None
+
+    def authenticate(self, username: str, password: str) -> Optional[str]:
+        """
+        向媒体服务器验证指定用户的密码。
+
+        :param username: 待认证的用户名
+        :param password: 待认证的密码，无密码用户可为空字符串
+        :return: 成功时返回访问令牌；配置不完整或认证失败时返回 None
+        """
+        result = self.authenticate_with_identity(username, password)
+        return result[0] if result else None
 
     def get_server_id(self) -> Optional[str]:
         """
@@ -696,13 +823,19 @@ class Jellyfin:
             return []
 
     def _browse_config(
-        self, username: Optional[str] = None, *, require_user: bool = True, user_token: Optional[str] = None
+        self,
+        username: Optional[str] = None,
+        *,
+        require_user: bool = True,
+        user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[EmbyBrowseConfig]:
         """
         构造当前 Jellyfin 实例的统一浏览协议配置。
 
         :param username: 可选用户名
         :param user_token: 可选绑定令牌，优先使用并严格限定用户
+        :param remote_user_id: 可选已持久化的远端用户标识
         :param require_user: 是否要求存在有效用户标识
         :return: 协议配置；未完成初始化或缺少所需用户时返回 None
         """
@@ -711,7 +844,11 @@ class Jellyfin:
                 return None
             headers = emby_build_auth_headers(user_token, server_type="jellyfin")
             bound_user_id = emby_bound_user_id(
-                RequestUtils(headers=headers, timeout=15), self._host, user_token, username=username,
+                RequestUtils(headers=headers, timeout=15),
+                self._host,
+                user_token,
+                username=username,
+                user_id=remote_user_id,
             )
             if not bound_user_id:
                 return None
@@ -756,13 +893,15 @@ class Jellyfin:
         limit: int = 30,
         username: Optional[str] = None,
         user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[_SchemaMediaServerBrowsePage]:
         """
         分页浏览 Jellyfin 媒体库并支持筛选、排序和搜索。
 
         :param user_token: 可选绑定令牌，读取该用户的观看状态
+        :param remote_user_id: 可选已持久化的远端用户标识
         """
-        cfg = self._browse_config(username, user_token=user_token)
+        cfg = self._browse_config(username, user_token=user_token, remote_user_id=remote_user_id)
         if not cfg:
             return None
         return emby_browse_items(
@@ -780,37 +919,72 @@ class Jellyfin:
             limit=limit,
         )
 
+    def browse_names(
+        self,
+        query: _SchemaMediaServerBrowseIndexQuery,
+        *,
+        username: Optional[str] = None,
+        user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
+    ) -> Optional[Iterable[list[MediaServerBrowseName]]]:
+        """
+        在当前 Jellyfin 用户范围内读取轻量名称索引。
+
+        :param query: 与媒体库浏览一致的查询范围，包括合集类型
+        :param username: 可选用户名
+        :param user_token: 可选绑定令牌
+        :param remote_user_id: 持久化绑定的远端账号标识
+        :return: 按名称排序的轻量页，无法建立会话时为 None
+        """
+        cfg = self._browse_config(username, user_token=user_token, remote_user_id=remote_user_id)
+        return emby_browse_names(cfg, query) if cfg else None
+
     def get_filter_options(
-        self, library_id: Optional[str] = None, username: Optional[str] = None, user_token: Optional[str] = None
+        self,
+        library_id: Optional[str] = None,
+        username: Optional[str] = None,
+        user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[_SchemaMediaServerFilterOptions]:
         """
         获取 Jellyfin 指定媒体库的风格、年份与排序筛选选项。
 
         :param user_token: 可选绑定令牌，读取该用户的观看状态
+        :param remote_user_id: 可选已持久化的远端用户标识
         """
-        cfg = self._browse_config(username, user_token=user_token)
+        cfg = self._browse_config(username, user_token=user_token, remote_user_id=remote_user_id)
         return emby_filter_options(cfg, library_id=library_id) if cfg else None
 
     def get_item_detail(
-        self, item_id: str, username: Optional[str] = None, user_token: Optional[str] = None
+        self,
+        item_id: str,
+        username: Optional[str] = None,
+        user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[_SchemaMediaServerItemDetail]:
         """
         获取 Jellyfin 单个条目的完整详情（含多版本及音轨字幕轨道）。
 
         :param user_token: 可选绑定令牌，读取该用户的观看状态
+        :param remote_user_id: 可选已持久化的远端用户标识
         """
-        cfg = self._browse_config(username, user_token=user_token)
+        cfg = self._browse_config(username, user_token=user_token, remote_user_id=remote_user_id)
         return emby_item_detail(cfg, item_id) if cfg else None
 
     def get_seasons(
-        self, series_id: str, username: Optional[str] = None, user_token: Optional[str] = None
+        self,
+        series_id: str,
+        username: Optional[str] = None,
+        user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerBrowseItem]]:
         """
         获取 Jellyfin 电视剧的全部季卡片信息。
 
         :param user_token: 可选绑定令牌，读取该用户的观看状态
+        :param remote_user_id: 可选已持久化的远端用户标识
         """
-        cfg = self._browse_config(username, user_token=user_token)
+        cfg = self._browse_config(username, user_token=user_token, remote_user_id=remote_user_id)
         return emby_seasons(cfg, series_id) if cfg else None
 
     def get_season_episodes(
@@ -821,13 +995,15 @@ class Jellyfin:
         season: Optional[int] = None,
         username: Optional[str] = None,
         user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerBrowseItem]]:
         """
         获取 Jellyfin 电视剧指定季的全部单集详情卡片。
 
         :param user_token: 可选绑定令牌，读取该用户的观看状态
+        :param remote_user_id: 可选已持久化的远端用户标识
         """
-        cfg = self._browse_config(username, user_token=user_token)
+        cfg = self._browse_config(username, user_token=user_token, remote_user_id=remote_user_id)
         return emby_season_episodes(cfg, series_id, season_id=season_id, season=season) if cfg else None
 
     def get_subtitle_url(self, item_id: str, subtitle_id: str) -> Optional[str]:
@@ -836,6 +1012,15 @@ class Jellyfin:
         """
         cfg = self._browse_config(require_user=False)
         return emby_subtitle_url(cfg, item_id, subtitle_id) if cfg else None
+
+    def get_chapter_image_url(
+        self, item_id: str, index: int, max_width: Optional[int] = 320
+    ) -> Optional[str]:
+        """
+        解析 Jellyfin 服务端章节缩略图的上游地址。
+        """
+        cfg = self._browse_config(require_user=False)
+        return emby_chapter_image_url(cfg, item_id, index, max_width=max_width) if cfg else None
 
     def prepare_playback_session(
         self,
@@ -867,7 +1052,13 @@ class Jellyfin:
         )
 
     def set_played(
-        self, item_id: str, *, played: bool, user_token: str, username: Optional[str] = None,
+        self,
+        item_id: str,
+        *,
+        played: bool,
+        user_token: str,
+        username: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> bool:
         """
         修改绑定账号的已播放状态，禁止使用配置账号或管理员令牌兜底。
@@ -876,11 +1067,12 @@ class Jellyfin:
         :param played: 目标已播放状态
         :param user_token: 当前用户绑定的访问令牌
         :param username: 绑定时认证的远端用户名
+        :param remote_user_id: 可选已持久化的远端用户标识
         :return: 服务端确认写入时为 True
         """
         return emby_set_played(
             self._host or "", item_id, played=played, user_token=user_token,
-            username=username, server_type="jellyfin",
+            username=username, remote_user_id=remote_user_id, server_type="jellyfin",
         )
 
     def report_progress(
@@ -1276,6 +1468,378 @@ class Jellyfin:
             return False
         return None
 
+    def __get_library_scan_state(self) -> str:
+        """
+        读取 Jellyfin 扫描媒体库计划任务的状态。
+
+        :return: 任务状态小写字符串（如 running、cancelling）；无法确认时返回空字符串
+        """
+        if not self._host or not self._apikey:
+            return ""
+        try:
+            res = self._request().get_res(
+                f"{self._host}ScheduledTasks",
+                {"api_key": self._apikey},
+            )
+            if not res:
+                return ""
+            for task in res.json() or []:
+                if isinstance(task, dict) and task.get("Key") == "RefreshLibrary":
+                    return str(task.get("State") or "").lower()
+        except Exception as e:
+            logger.debug(f"读取Jellyfin计划任务状态出错：{str(e)}")
+        return ""
+
+    def refresh_library_by_items(self, items: List[_SchemaRefreshMediaItem]) -> Optional[bool]:
+        """
+        按媒体身份和目标路径定位 Jellyfin 条目，并逐个触发完整元数据刷新。
+
+        条目级刷新使用 ``MetadataRefreshMode=FullRefresh``；默认 ``ReplaceAllMetadata=true``
+        让本地 NFO 覆盖已有标题与简介，检测到本地 NFO 元数据保存器启用时降级为不替换，
+        避免刷新跳过本地 NFO Provider 并反写 NFO。始终 ``ReplaceAllImages=false`` 保护已生成图片。
+        无法定位到具体条目时退回整库扫描，不对整库执行替换元数据；扫描任务运行期间跳过整库扫描，
+        任务空闲后在下一次刷新时补刷一次。
+
+        :param items: 包含媒体类型、标题、年份及目标路径的刷新请求列表
+        :return: 输入为空时返回 False；有任一刷新失败时返回 False，全部成功或无需刷新时返回 True
+        """
+        if not items:
+            return False
+        logger.info("开始刷新Jellyfin媒体库条目...")
+        success = True
+        nfo_saver = self.__jellyfin_nfo_saver_state()
+        if nfo_saver is None:
+            replace_metadata = False
+            logger.warning("无法确认 Jellyfin 本地 NFO 元数据保存器配置，条目刷新将不替换元数据")
+        elif nfo_saver:
+            replace_metadata = False
+            logger.warning("检测到 Jellyfin 启用了本地 NFO 元数据保存器，条目刷新将不替换元数据以避免覆盖 NFO")
+        else:
+            replace_metadata = True
+        item_ids: List[str] = []
+        fallback_root = False
+        series_unique_cache: dict[tuple[str, str], bool] = {}
+        for item in items:
+            resolved = self.__get_jellyfin_item_id_by_item(item, series_unique_cache)
+            if resolved:
+                for item_id in resolved:
+                    if item_id and item_id not in item_ids:
+                        item_ids.append(item_id)
+            else:
+                fallback_root = True
+        for item_id in item_ids:
+            refreshed = self.__refresh_jellyfin_item(item_id, replace_metadata=replace_metadata)
+            success = bool(refreshed) and success
+        if fallback_root or self._pending_library_refresh:
+            scan_state = self.__get_library_scan_state()
+            if scan_state in ("running", "cancelling"):
+                if fallback_root:
+                    self._pending_library_refresh = True
+                    logger.info(f"Jellyfin 整库扫描跳过（扫描任务 {scan_state}，存在无法定位到条目的刷新请求）")
+                else:
+                    logger.info(f"Jellyfin 整库扫描跳过（扫描任务 {scan_state}，待补刷延后）")
+            else:
+                if fallback_root:
+                    logger.warning("存在无法定位到 Jellyfin 条目的刷新请求，退回整库扫描")
+                else:
+                    logger.info("Jellyfin 整库扫描补刷（扫描任务空闲）")
+                if self.refresh_root_library():
+                    self._pending_library_refresh = False
+                    self._pending_library_refresh_attempts = 0
+                else:
+                    success = False
+                    self.__record_pending_library_refresh_failure()
+        logger.info("Jellyfin媒体库条目刷新完成")
+        return success
+
+    def __record_pending_library_refresh_failure(self) -> None:
+        """
+        记录补刷整库扫描失败次数，超过上限后放弃待补刷标记，避免无限重试。
+        """
+        self._pending_library_refresh_attempts += 1
+        if self._pending_library_refresh_attempts >= self._PENDING_LIBRARY_REFRESH_MAX_ATTEMPTS:
+            logger.error(
+                f"Jellyfin 整库扫描补刷放弃（连续失败 {self._pending_library_refresh_attempts} 次）"
+            )
+            self._pending_library_refresh = False
+            self._pending_library_refresh_attempts = 0
+            return
+        self._pending_library_refresh = True
+
+    def __refresh_jellyfin_item(self, item_id: str, *, replace_metadata: bool = True) -> bool:
+        """
+        请求 Jellyfin 对单个条目执行完整元数据刷新。
+
+        :param item_id: Jellyfin 条目标识
+        :param replace_metadata: 是否替换已有元数据；本地 NFO 保存器启用时应为 False
+        :return: 请求被接受时返回 True；配置缺失、条目不存在或请求异常时返回 False
+        """
+        if not self._host or not self._apikey:
+            return False
+        url = f"{self._host}Items/{item_id}/Refresh"
+        params = {
+            "MetadataRefreshMode": "FullRefresh",
+            "ReplaceAllMetadata": "true" if replace_metadata else "false",
+            "ReplaceAllImages": "false",
+        }
+        try:
+            res = self._request().post_res(url, params=params)
+            if res:
+                return True
+            if res is not None:
+                if res.status_code in (401, 403):
+                    logger.error(f"刷新Jellyfin条目 {item_id} 失败，鉴权或权限不足：HTTP {res.status_code}")
+                elif res.status_code == 404:
+                    logger.error(f"刷新Jellyfin条目 {item_id} 失败，条目不存在：HTTP 404")
+                else:
+                    logger.error(f"刷新Jellyfin条目 {item_id} 失败，HTTP状态：{res.status_code}")
+            else:
+                logger.error(f"刷新Jellyfin条目 {item_id} 失败，无法连接Jellyfin！")
+        except Exception as e:
+            logger.error(f"刷新Jellyfin条目 {item_id} 出错：{str(e)}")
+            return False
+        return False
+
+    def __jellyfin_nfo_saver_state(self) -> Optional[bool]:
+        """
+        检查媒体库的本地 NFO 元数据保存器配置状态。
+
+        启用 NFO 保存器时，Jellyfin 在 ``ReplaceAllMetadata=true`` 下会跳过本地 NFO Provider，
+        反而可能用远端元数据反写 MoviePilot 生成的 NFO；此时应降级为不替换元数据。
+
+        :return: True 表示已启用 NFO 保存器，False 表示未启用，None 表示查询失败无法确认
+        """
+        if not self._host or not self._apikey:
+            return None
+        url = f"{self._host}Library/VirtualFolders"
+        try:
+            res = self._request().get_res(url, {"api_key": self._apikey})
+            if not res:
+                return None
+            for folder in res.json():
+                type_options = (folder.get("LibraryOptions") or {}).get("TypeOptions") or []
+                for option in type_options:
+                    for saver in option.get("MetadataSavers") or []:
+                        if "nfo" in str(saver).lower():
+                            return True
+            return False
+        except Exception as e:
+            logger.error(f"读取Jellyfin媒体库配置出错：{str(e)}")
+            return None
+
+    def __get_jellyfin_item_id_by_item(
+            self,
+            item: _SchemaRefreshMediaItem,
+            series_unique_cache: Optional[dict[tuple[str, str], bool]] = None,
+    ) -> List[str]:
+        """
+        根据媒体身份与目标路径定位需要刷新的 Jellyfin 条目。
+
+        电视剧优先按目标路径（含多版本媒体源路径）定位到季或集，路径尚未同步时按季集号兜底；
+        电影按标题与年份定位；缺少足够身份信息时返回空列表。
+
+        :param item: 待刷新的媒体信息与目标路径
+        :param series_unique_cache: 批次内剧集身份唯一性缓存
+        :return: Jellyfin 条目标识列表；无法定位时返回空列表
+        """
+        if not item.type:
+            return []
+        if item.type == MediaType.TV and item.title and item.year:
+            series_id = self.__get_jellyfin_series_id_by_name(item.title, str(item.year))
+            if not series_id:
+                return []
+            if item.target_path:
+                matched = self.__get_jellyfin_items_by_path(series_id, item.target_path)
+                if matched:
+                    return matched
+                matched = self.__get_jellyfin_fallback_item_ids(item, series_id, series_unique_cache)
+                if matched:
+                    return matched
+                # 已定位到剧集但按路径和季集号都找不到季/集时，不退回对整剧执行 ReplaceAllMetadata 强制刷新。
+                logger.warning(
+                    f"未能在剧集 {item.title} 下定位到路径 {item.target_path} 对应的季/集条目，"
+                    f"将退回整库扫描"
+                )
+                return []
+            return [series_id]
+        if item.type == MediaType.MOVIE and item.title and item.year:
+            movies = self.get_movies(item.title, str(item.year)) or []
+            return [movie.item_id for movie in movies if movie.item_id]
+        return []
+
+    def __get_jellyfin_fallback_item_ids(
+            self,
+            item: _SchemaRefreshMediaItem,
+            series_id: str,
+            series_unique_cache: Optional[dict[tuple[str, str], bool]] = None,
+    ) -> List[str]:
+        """
+        路径未同步时按季集号兜底定位季或集条目。
+
+        仅在剧集身份与季集命中均唯一时生效；命中多条或剧集不唯一时返回空列表，
+        由调用方退回整库扫描。
+
+        :param item: 待刷新的媒体信息与季集号
+        :param series_id: 已定位的剧集条目标识
+        :param series_unique_cache: 批次内剧集身份唯一性缓存
+        :return: 唯一匹配的条目标识列表；否则返回空列表
+        """
+        title = item.title or ""
+        if not title or item.season is None:
+            return []
+        year = str(item.year)
+        cache = series_unique_cache if series_unique_cache is not None else {}
+        cache_key = (title, year)
+        unique = cache.get(cache_key)
+        if unique is None:
+            unique = self.__is_jellyfin_series_unique(title, year)
+            cache[cache_key] = unique
+        if not unique:
+            logger.warning(f"剧集 {title} ({year}) Jellyfin 条目不唯一或无法确认，跳过季集号兜底")
+            return []
+        matched, ambiguous = self.__get_jellyfin_items_by_season_episode(
+            series_id, item.season, item.episode
+        )
+        if ambiguous:
+            logger.warning(f"剧集 {title} 季集号兜底命中重复条目，退回整库扫描")
+            return []
+        if not matched:
+            return []
+        logger.info(f"剧集 {title} 路径未同步，按季集号兜底刷新 {len(matched)} 个条目")
+        return matched
+
+    def __is_jellyfin_series_unique(self, name: Optional[str], year: Optional[str]) -> bool:
+        """
+        检查 Jellyfin 中标题与年份完全匹配的剧集条目是否唯一。
+
+        :param name: 剧名
+        :param year: 首播年份
+        :return: 唯一命中时返回 True；无命中、多命中或查询失败时返回 False
+        """
+        if not self._host or not self._apikey or not self.user or not name:
+            return False
+        url = f"{self._host}Users/{self.user}/Items"
+        params = {
+            "IncludeItemTypes": "Series",
+            "Recursive": "true",
+            "searchTerm": name,
+            "Limit": 10,
+            "api_key": self._apikey,
+        }
+        matched = 0
+        try:
+            for res_item in read_emby_query_items(self._request(), url, params):
+                if res_item.get("Name") == name and (
+                    not year or str(res_item.get("ProductionYear")) == str(year)
+                ):
+                    matched += 1
+                    if matched > 1:
+                        return False
+        except Exception as e:
+            logger.error(f"查询Jellyfin剧集条目出错：{str(e)}")
+            return False
+        return matched == 1
+
+    def __get_jellyfin_items_by_path(self, parent_id: str, target_path: Path) -> List[str]:
+        """
+        在指定剧集下按路径定位季或集条目，避免整剧刷新。
+
+        文件路径精确匹配 Jellyfin 的 Episode.Path 或任一 MediaSources[].Path（多版本文件）；
+        目录路径才进行范围匹配，覆盖该目录及其下的 Season/Episode。路径比较前统一归一化分隔符、
+        尾斜杠与 Windows 大小写。
+
+        :param parent_id: 剧集条目标识
+        :param target_path: 待刷新的文件或目录路径
+        :return: 匹配条目标识列表；路径无法匹配或查询失败时返回空列表
+        """
+        if not self._host or not self._apikey or not self.user:
+            return []
+        target = _normalize_jellyfin_path(target_path)
+        is_file = _path_looks_like_file(target)
+        url = f"{self._host}Users/{self.user}/Items"
+        params = {
+            "ParentId": parent_id,
+            "Recursive": "true",
+            "IncludeItemTypes": "Season,Episode",
+            "Fields": "Path,MediaSources",
+            "api_key": self._apikey,
+        }
+        matched: List[str] = []
+        try:
+            for item in read_emby_query_items(self._request(), url, params):
+                item_id = _optional_text(item.get("Id"))
+                candidates = _jellyfin_item_paths(item)
+                if not item_id or not candidates:
+                    continue
+                if is_file:
+                    # 单集文件只匹配目标 Episode，不扩大到同目录其它集。
+                    if target in candidates:
+                        matched.append(item_id)
+                elif any(
+                        candidate == target or candidate.startswith(target + "/")
+                        for candidate in candidates
+                ):
+                    matched.append(item_id)
+        except Exception as e:
+            logger.error(f"按路径定位Jellyfin条目出错：{str(e)}")
+            return []
+        return matched
+
+    def __get_jellyfin_items_by_season_episode(
+            self,
+            parent_id: str,
+            season: int,
+            episode: Optional[int] = None,
+    ) -> tuple[List[str], bool]:
+        """
+        在指定剧集下按季号/集号定位季或集条目，供目标路径尚未同步到 Jellyfin 时兜底。
+
+        :param parent_id: 剧集条目标识
+        :param season: 季编号
+        :param episode: 集编号；为空时匹配该季及其下全部分集
+        :return: (匹配标识列表, 是否命中重复条目)；无法匹配或查询失败时返回 ([], False)
+        """
+        if not self._host or not self._apikey or not self.user:
+            return [], False
+        url = f"{self._host}Users/{self.user}/Items"
+        params = {
+            "ParentId": parent_id,
+            "Recursive": "true",
+            "IncludeItemTypes": "Season,Episode",
+            "api_key": self._apikey,
+        }
+        matched: List[str] = []
+        season_matched = False
+        seen_episode_numbers: set[object] = set()
+        try:
+            for item in read_emby_query_items(self._request(), url, params):
+                item_id = _optional_text(item.get("Id"))
+                if not item_id:
+                    continue
+                item_type = item.get("Type")
+                if item_type == "Season" and episode is None and item.get("IndexNumber") == season:
+                    if season_matched:
+                        return [], True
+                    season_matched = True
+                    matched.append(item_id)
+                elif (
+                        item_type == "Episode"
+                        and item.get("ParentIndexNumber") == season
+                        and (episode is None or item.get("IndexNumber") == episode)
+                ):
+                    if episode is not None and matched:
+                        return [], True
+                    if episode is None:
+                        number = item.get("IndexNumber")
+                        if number in seen_episode_numbers:
+                            return [], True
+                        seen_episode_numbers.add(number)
+                    matched.append(item_id)
+        except Exception as e:
+            logger.error(f"按季集号定位Jellyfin条目出错：{str(e)}")
+            return [], False
+        return matched, False
+
     def get_webhook_message(self, body: Any) -> Optional[_SchemaWebhookEventInfo]:
         """
         解析 Jellyfin Webhook，并补全统一事件和媒体路径。
@@ -1393,28 +1957,43 @@ class Jellyfin:
             logger.error(f"连接Users/{self.user}/Items/{itemid}：" + str(e))
         return None
 
-    def get_items_count(self, parent: Optional[Union[str, int]],
-                        include_item_types: str = "Movie,Series") -> Optional[int]:
+    def get_items_count(
+        self,
+        parent: Optional[Union[str, int]],
+        include_item_types: str = "Movie,Series",
+        *,
+        user_id: Optional[Union[str, int]] = None,
+        user_token: Optional[str] = None,
+    ) -> Optional[int]:
         """
         递归统计指定媒体库内的可同步条目。
 
         :param parent: 媒体库标识
         :param include_item_types: 逗号分隔的服务端条目类型，默认 Movie,Series
+        :param user_id: 可选目标用户标识，绑定模式下与 user_token 成对使用
+        :param user_token: 可选当前用户绑定的访问令牌
         :return: 条目总数；输入或配置不完整、响应缺少计数或查询失败时返回 None
         """
-        if not parent or not self._host or not self._apikey or not self.user:
+        effective_user = user_id if user_token else self.user
+        effective_key = user_token or self._apikey
+        if not parent or not self._host or not effective_key or not effective_user:
             return None
-        url = f"{self._host}Users/{self.user}/Items"
+        url = f"{self._host}Users/{effective_user}/Items"
         params = {
             "ParentId": parent,
             "Recursive": "true",
             "CollapseBoxSetItems": "false",
             "IncludeItemTypes": include_item_types,
             "Limit": 0,
-            "api_key": self._apikey,
+            "api_key": effective_key,
         }
+        request = (
+            RequestUtils(headers=emby_build_auth_headers(user_token, server_type="jellyfin"), timeout=15)
+            if user_token
+            else self._request()
+        )
         try:
-            res = self._request().get_res(url, params)
+            res = request.get_res(url, params)
             if not res or res.status_code != 200:
                 return None
             total_count = res.json().get("TotalRecordCount")
@@ -1558,6 +2137,8 @@ class Jellyfin:
         username: Optional[str] = None,
         *,
         query: Optional[MediaServerQueryOptions] = None,
+        user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerPlayItem]]:
         """
         查询用户的继续观看列表并按可同步媒体库路径筛选。
@@ -1565,15 +2146,14 @@ class Jellyfin:
         :param num: 最多保留的条目数量，默认 12
         :param username: 用于限定可见内容的用户名，省略时使用当前实例的查询用户
         :param query: 可选查询内容投影，省略时保留原有请求和返回内容
+        :param user_token: 可选当前用户绑定的访问令牌，显式指定时禁止回退配置账号
+        :param remote_user_id: 可选已持久化的远端用户标识
         :return: 电影或电视剧播放条目列表；配置不完整、用户不可用或请求失败时返回 None
         """
-        if not self._host or not self._apikey:
-            return None
-        if username:
-            user = self.get_user(username)
-        else:
-            user = self.user
-        if not user:
+        user, request, api_key = self._resolve_user_request(
+            username, user_token=user_token, remote_user_id=remote_user_id,
+        )
+        if not user or not request or not api_key:
             return None
 
         url = f"{self._host}Users/{user}/Items/Resume"
@@ -1581,12 +2161,12 @@ class Jellyfin:
             "Limit": 100,
             "MediaTypes": "Video",
             "Fields": "ProductionYear,Path",
-            "api_key": self._apikey,
+            "api_key": api_key,
         }
         options = query or MediaServerQueryOptions()
         try:
             params.update(emby_query_params(query.with_fields(MediaServerField.PATH) if query is not None else None))
-            res = self._request().get_res(url, params)
+            res = request.get_res(url, params)
             if res:
                 result = res.json().get("Items") or []
                 ret_resume: list[_SchemaMediaServerPlayItem] = []
@@ -1606,7 +2186,7 @@ class Jellyfin:
                         continue
                     item_type = MediaType.MOVIE.value if item.get("Type") == "Movie" else MediaType.TV.value
                     link = self.get_play_url(item.get("Id")) if options.includes(MediaServerField.LINK) else None
-                    image = self._get_resume_image(item, query)
+                    image = self._get_resume_image(item, query, request=request if user_token else None)
                     if item_type == MediaType.MOVIE.value:
                         title = item.get("Name")
                         subtitle = str(item.get("ProductionYear")) if item.get("ProductionYear") else None
@@ -1636,12 +2216,15 @@ class Jellyfin:
         self,
         item: dict[str, Any],
         query: Optional[MediaServerQueryOptions],
+        *,
+        request: Optional[RequestUtils] = None,
     ) -> Optional[str]:
         """
         仅在请求图片时运行原有继续观看封面选择与探测逻辑。
 
         :param item: 继续观看接口返回的原始条目
         :param query: 可选内容投影；未指定时保留原有图片行为
+        :param request: 可选探测图片时复用的请求工具，绑定模式下保持用户令牌
         :return: 可用图片链接；调用方不需要图片时返回 None 且不探测图片
         """
         if query is not None and not query.includes(MediaServerField.IMAGES):
@@ -1652,7 +2235,7 @@ class Jellyfin:
         else:
             image = self.__get_local_image_by_id(item.get("Id"))
         # 小部分剧集无[xxx-S01E01-thumb.jpg]图片
-        image_res = self._request().get_res(image)
+        image_res = (request or self._request()).get_res(image)
         if not image_res or image_res.status_code == 404:
             image = self.generate_image_link(item["Id"], "Backdrop", False)
         return image
@@ -1664,6 +2247,7 @@ class Jellyfin:
         *,
         query: Optional[MediaServerQueryOptions] = None,
         user_token: Optional[str] = None,
+        remote_user_id: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerPlayItem]]:
         """
         查询用户最近入库的媒体条目。
@@ -1671,6 +2255,7 @@ class Jellyfin:
         :param num: 最多保留的条目数量，默认 20；按入库时间查询电影与剧集顶层条目后再按库路径筛选
         :param username: 用于限定可见内容的用户名，省略时使用当前实例的查询用户
         :param user_token: 当前用户绑定的媒体服务器令牌，优先使用其所属用户
+        :param remote_user_id: 可选已持久化的远端用户标识
         :param query: 可选查询内容投影，省略时保留原有请求和返回内容
         :return: 转换后的最新媒体列表；配置不完整、用户不可用或请求失败时返回 None
         """
@@ -1679,7 +2264,9 @@ class Jellyfin:
         request = self._request(headers={"Authorization": f'MediaBrowser Token="{user_token}"'}) if user_token else self._request()
         user: Optional[Union[str, int]]
         if user_token:
-            user = emby_bound_user_id(request, self._host, user_token, username=username)
+            user = emby_bound_user_id(
+                request, self._host, user_token, username=username, user_id=remote_user_id,
+            )
         elif username:
             user = self.get_user(username)
         else:

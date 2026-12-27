@@ -2,7 +2,8 @@
 整理历史写入所需的稳定字段投影。
 """
 
-from typing import Any, Optional, TypedDict, Union
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, Optional, Protocol, TypedDict, Union
 
 from app.application.classification.reference import effective_classification_snapshot
 from app.domain.context import MediaInfo, MusicInfo
@@ -12,6 +13,9 @@ from app.schemas.file import FileItem
 from app.schemas.media import resolve_media_identity
 from app.schemas.transfer import TransferInfo
 from app.schemas.types import MUSIC_ENTITY_RECORDING
+
+if TYPE_CHECKING:
+    from app.application.history.contracts import TransferHistorySnapshot
 
 
 def classification_fields(
@@ -68,6 +72,10 @@ def success_fields(
     transferinfo: TransferInfo,
     downloader: Optional[str] = None,
     download_hash: Optional[str] = None,
+    episode_format: Optional[str] = None,
+    episode_detail: Optional[str] = None,
+    episode_offset: Optional[str] = None,
+    episode_part: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     投影转移成功记录，不执行数据库写入。
@@ -78,6 +86,10 @@ def success_fields(
     :param transferinfo: 整理结果
     :param downloader: 下载器
     :param download_hash: 种子 hash
+    :param episode_format: 手动整理的集数定位模板
+    :param episode_detail: 手动整理的指定集数
+    :param episode_offset: 手动整理的集数偏移表达式
+    :param episode_part: 手动整理的分段标识
     :return: 可构造类型化写入命令的历史字段
     """
     media_source, media_id = resolve_media_identity(media=mediainfo)
@@ -108,11 +120,67 @@ def success_fields(
         downloader=downloader,
         download_hash=download_hash,
         episode_group=mediainfo.episode_group,
+        episode_format=episode_format,
+        episode_detail=episode_detail,
+        episode_offset=episode_offset,
+        episode_part=episode_part,
         status=True,
         retry_count=0,
         auto_paused=False,
         files=transferinfo.file_list,
     )
+
+
+class TransferFailureRecord(Protocol):
+    """
+    判断失败任务是否写入过目标所需的最小历史视图。
+    """
+
+    @property
+    def status(self) -> Optional[bool]:
+        """
+        本次整理是否成功。
+        """
+
+    @property
+    def errmsg(self) -> Optional[str]:
+        """
+        整理失败的可读原因。
+        """
+
+    @property
+    def failure_stage(self) -> Optional[str]:
+        """
+        整理失败所在的业务阶段，旧记录可能为空。
+        """
+
+
+def refused_existing_target(history: TransferFailureRecord) -> bool:
+    """
+    判断失败记录中的目标是否为整理前已存在的媒体文件。
+
+    因同名文件拒绝覆盖时，失败记录仍保存目标路径供界面展示，但该文件来自其他整理任务或用户，
+    重新规划可能写入另一个目标，不能把它当作本任务的旧产物清理。旧记录没有失败阶段时按原因文本归类。
+
+    :param history: 提供状态、失败阶段和原因的整理历史
+    :return: 目标已存在且本任务没有写入时返回 True
+    """
+    from app.application.transfer.feedback import TransferFailureStage, classify_transfer_failure
+
+    if history.status:
+        return False
+    stage = history.failure_stage or classify_transfer_failure(history.errmsg).stage
+    return bool(stage == TransferFailureStage.OVERWRITE)
+
+
+def without_refused_target(history: "TransferHistorySnapshot") -> "TransferHistorySnapshot":
+    """
+    去除拒绝覆盖记录中的目标，使清理旧历史时不会删除已有媒体文件。
+
+    :param history: 即将清理的失败历史
+    :return: 目标由本任务写入时返回原记录，否则返回不含目标文件的副本
+    """
+    return replace(history, dest_fileitem=None) if refused_existing_target(history) else history
 
 
 def failure_fields(
@@ -125,6 +193,10 @@ def failure_fields(
     download_hash: Optional[str] = None,
     retry_count: Optional[int] = None,
     auto_paused: bool = False,
+    episode_format: Optional[str] = None,
+    episode_detail: Optional[str] = None,
+    episode_offset: Optional[str] = None,
+    episode_part: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     投影转移失败记录，不执行数据库写入。
@@ -142,6 +214,10 @@ def failure_fields(
     :param download_hash: 种子 hash
     :param retry_count: 当前文件版本累计失败次数
     :param auto_paused: 是否已达到自动整理暂停阈值
+    :param episode_format: 手动整理的集数定位模板
+    :param episode_detail: 手动整理的指定集数
+    :param episode_offset: 手动整理的集数偏移表达式
+    :param episode_part: 手动整理的分段标识
     :return: 可构造类型化写入命令的历史字段
     """
     from app.application.transfer.feedback import classify_transfer_failure
@@ -183,6 +259,10 @@ def failure_fields(
             downloader=downloader,
             download_hash=download_hash,
             episode_group=mediainfo.episode_group,
+            episode_format=episode_format,
+            episode_detail=episode_detail,
+            episode_offset=episode_offset,
+            episode_part=episode_part,
             status=False,
             errmsg=public_error,
             failure_stage=transferinfo.failure_stage or feedback.stage.value,
@@ -213,6 +293,10 @@ def failure_fields(
             mode=mode,
             seasons=meta.season if meta else None,
             episodes=meta.episode if meta else None,
+            episode_format=episode_format,
+            episode_detail=episode_detail,
+            episode_offset=episode_offset,
+            episode_part=episode_part,
             downloader=downloader,
             download_hash=download_hash,
             status=False,

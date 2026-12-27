@@ -13,6 +13,11 @@ Models are SQLAlchemy declarative classes. Each model maps to one database table
 | `TransferHistory` | File transfer history |
 | `DownloadHistory` / `DownloadFiles` | Download task history and file list |
 | `MediaServerItem` | Media server library item cache |
+| `MusicArtistAlias` | MusicBrainz artist canonical names and confirmed aliases/source credits |
+
+`MusicArtistAlias` also retains MusicBrainz alias locale/type/primary metadata for
+stable display-name selection. An operator can set `display_name` on an artist row
+to override the configured alias preference for that MusicBrainz artist.
 | `SystemConfig` | Runtime key-value configuration store |
 | `UserConfig` | Per-user configuration store |
 | `User` | User accounts |
@@ -24,6 +29,7 @@ Models are SQLAlchemy declarative classes. Each model maps to one database table
 | `PassKey` | Passkey authentication records |
 | `Workflow` | Workflow definitions |
 | `WidgetRegistration` | 每账号每安装的小组件只读凭据摘要与到期时间，不保存原文 |
+| `McpApiKey` | 每用户的个人 MCP API 密钥摘要、备注、脱敏前缀、到期时间与最近使用时间，不保存原文 |
 
 ---
 
@@ -45,6 +51,15 @@ alembic revision -m "describe the change"
 
 **Review the auto-generated migration before committing** — auto-generation can miss nullable changes, index modifications, or SQLite-incompatible operations.
 
+`c7e0a3f5b912` merges the workflow-definition/Agent-history branch
+(`a4c8e2f6b901` → `b6d9f2a4c810`) with the native-notification branch
+(`f2a6c8e1d903`). Startup upgrades an existing single revision by executing only
+the missing branch, then records the unique merge head. Keep a complete database
+backup before upgrading. Automatic downgrade stops at the merge revision before
+changing columns, data, or version markers; to roll back, stop the service and
+restore the complete pre-upgrade backup with its matching application version.
+Reverting application code alone does not undo this migration.
+
 ---
 
 ## Data Access Layer (Oper Pattern)
@@ -62,6 +77,7 @@ directly in chain, module, or endpoint code.
 | `DownloadFailureOper` | `oper/downloadfailure.py` |
 | `DownloadHistoryOper` | `oper/downloadhistory.py` |
 | `MediaServerOper` | `oper/mediaserver.py` |
+| `McpApiKeyOper` | `oper/mcpkey.py` |
 | `MessageOper` | `oper/message.py` |
 | `PluginDataOper` | `oper/plugindata.py` |
 | `PluginIdentityOper` | `oper/pluginidentity.py` |
@@ -219,7 +235,17 @@ shared `DATA_CLEANUP_ENABLE` policy when it has a safe time boundary:
 - `message`, `downloadhistory` and orphaned `downloadfiles`, `siteuserdata`,
   `transferhistory`, `downloadfailure`, and `subscribehistory` use their own
   user-configurable retention periods.
+- `subscribeactivity` 按活动归属及终态轮次保留期清理。
+  无归属回收要求订阅与完成历史都不再持有同一 `activity_key`。显式删除及历史保留期清理在
+  同一 Session/UoW 中回收，正常完成先 flush 历史以保留活动。独立无归属活动维护项遵循总开关，
+  不依赖历史保留期大于零；实际 DELETE 必须重新检查两表 NOT EXISTS。完成与订阅删除通过数据库锁定方式
+  串行化：PostgreSQL 使用订阅行锁，SQLite 完成路径先用无值变化的 UPDATE 取得写锁，防止过期快照在回收后
+  重建归属；写前归属查询只减少迟到写入，遗留无归属活动仍由后续维护收敛。两张归属表的 `activity_key`
+  保持无索引。批次 LIMIT 限制删除数量，扫描工作量仍随记录增长。
+  搜索与刷新轮次按 UTC 结束时间及明确的终态分批清理，保留仍关联可恢复搜索任务的活动。
+  空跑与其他终态使用独立保留期。详见[订阅生命周期](../subscribe-lifecycle.md#活动归属与清理)。
 - `agentchat` removes only expired sessions not referenced by an `agenttask`;
+  存在未确认展示轮次的会话同样保留，最终 DELETE 重新比较全部清理条件。
   Agent 原始会话存于独立 `config/agent/runtime/history/users/<user-key>/state.db`，
   不新增主库模型或 Alembic 表。独立库沿用 `DATA_CLEANUP_ENABLE` 和 Agent 会话保留期，
   活跃用户后台维护按 last_active 分批删除；显式删除同步收回原文和 FTS，墓碑阻止在途复活。
@@ -230,7 +256,13 @@ shared `DATA_CLEANUP_ENABLE` policy when it has a safe time boundary:
 - `agentinvocation` stores only write-call identity, argument digests and fixed
   host status summaries. Successful/failed receipts and pending receipts that
   confirm an asynchronous submission are deleted in the same transaction as
-  their owning chat, including shared chat retention cleanup. Pending means
+  an explicit deletion of their last owning chat. 显式删除仍只删除目标单行，最终回执
+  DELETE 排除该行后重新检查是否还有同主体、同会话的聊天行；所有同步、异步终态删除
+  均先按回执主键顺序加锁，再删除回执和聊天行。自动会话保留期清理只删除符合条件的聊天行，终态回执由
+  独立清理项在同主体、同会话的所有聊天行均已消失后回收，避免遗留重复行丢失去重依据。
+  所有版本历史准备及旧接口创建均在 ensure 中先按主键锁现有回执，再创建或更新聊天行；孤立回执清理按同序获锁后，
+  使用独立 DELETE 重新检查终态、时间和聊天归属，保证 PostgreSQL READ COMMITTED
+  等待期间提交的新会话可见。Pending means
   submission is confirmed while downstream completion has not been observed;
   it is history rather than a queue to execute. Replaying the same invocation
   never repeats submission, but a new user intent may submit again.
@@ -481,6 +513,7 @@ can be accepted only once without Application knowing the configured backend.
 
 - **TransferHistory:** Records are inserted after every successful file transfer. Do not delete records without user confirmation.
 - **DownloadHistory:** Records are inserted when a download task is added. Linked `DownloadFiles` records track individual files within a torrent. Host query/write callers use frozen DTOs and the typed DownloadHistory port; ORM rows remain inside the adapter Session.
+- **DownloadTask:** Internal account bindings are keyed by downloader instance and torrent Hash, staged atomically with a newly created task's history. Reusing a task preserves its owner; a new creation replaces the binding. History retention uses `ON DELETE SET NULL` and never removes the binding. Downloader labels carry no ownership information.
 - **SystemConfig:** Values may be read and written freely at runtime. Changes to watched config keys trigger `on_config_changed()` on registered classes via `ConfigReloadMixin`.
 - **MediaServerItem:** This is a cache of the remote media server library. It is refreshed on media server sync events and can be safely cleared and rebuilt.
 

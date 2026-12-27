@@ -102,6 +102,8 @@ def test_web_permission_rules_enforce_categories_and_features() -> None:
     """
     assert has_web_permission(False, {"admin": True}, "manage") is False
     assert has_web_permission(True, {}, "manage", "manage.site") is True
+    assert has_web_permission(False, {"agent": True}, "agent") is True
+    assert has_web_permission(False, {"manage": True, "features": {"manage.agent": True}}, "agent") is False
 
     # 仅开通发现但关闭推荐子功能
     discovery_only = {"discovery": True, "features": {"discovery.recommend": False}}
@@ -527,3 +529,158 @@ def test_web_message_endpoint_binds_user_id_and_blocks_non_admin_commands(monkey
     )
     send_event.assert_not_called()
     assert posted and "只有管理员才有权限执行此命令" in str(getattr(posted[0], "title", ""))
+
+
+@pytest.mark.parametrize("identity", ["immutable-channel-account", None])
+def test_channel_download_tasks_keep_owner_boundary_with_web_manage_permissions(monkeypatch, identity):
+    """
+    渠道成员即使携带网页下载管理权限，也不能跨账号查询任务或退回同名过滤。
+    """
+    actor = SimpleNamespace(
+        authorization_id="channel-member", notification_identity=identity, name="reused-name",
+        is_superuser=False, permissions={"manage": True, "features": {"manage.downloading": True}},
+    )
+    listing = MagicMock(return_value=["owned-task"])
+    monkeypatch.setattr(download_endpoint, "DownloadChain", lambda: SimpleNamespace(downloading=listing))
+
+    result = download_endpoint.current(_=actor)
+
+    if identity:
+        assert result == ["owned-task"]
+        listing.assert_called_once_with(None, owner_identity=identity)
+    else:
+        assert result == []
+        listing.assert_not_called()
+
+
+@pytest.mark.parametrize("identity", ["immutable-channel-account", None])
+def test_channel_download_history_uses_current_owner_after_web_permission_merge(monkeypatch, identity):
+    """
+    下载历史与总数复核当前渠道授权并按不可变账号筛选，缺少归属时拒绝查询。
+    """
+    principal = SimpleNamespace(name="renamed-user", is_superuser=False, notification_identity=identity)
+    authorize = MagicMock(return_value=principal)
+    monkeypatch.setattr(
+        "app.application.security.authorization.get_channel_authorization",
+        lambda: SimpleNamespace(authorize_operation=authorize),
+    )
+    query = SimpleNamespace(list_download=AsyncMock(return_value=["owned-history"]), count_download=AsyncMock(return_value=1))
+    token = TokenPayload(sub=5, username="reused-name", super_user=False,
+                         agent_authorization_id="channel-member", agent_operation="download.history.list")
+    response = Response()
+
+    if identity:
+        result = asyncio.run(history_endpoint.download_history(page=1, count=10, query=query, _=token, response=response))
+        assert result == ["owned-history"]
+        query.list_download.assert_awaited_once_with(page=1, count=10, owner_identity=identity)
+        query.count_download.assert_awaited_once_with(owner_identity=identity)
+        assert response.headers["X-Total-Count"] == "1"
+    else:
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(history_endpoint.download_history(page=1, count=10, query=query, _=token, response=response))
+        assert error.value.status_code == 403
+        query.list_download.assert_not_awaited()
+        query.count_download.assert_not_awaited()
+    authorize.assert_called_once_with("channel-member", "download.history.list")
+
+
+def test_agent_access_gate_requires_agent_permission() -> None:
+    """
+    AI 助手访问校验：超管与具备 agent_chat 的渠道成员放行，普通网页用户需具备独立的智能助手权限。
+    """
+    from app.api.dependencies.auth import agent_access_allowed, ensure_agent_access, require_agent_access_async
+
+    regular = SimpleNamespace(is_superuser=False, is_active=True)
+    web_manager = SimpleNamespace(
+        is_superuser=False,
+        is_active=True,
+        permissions={"agent": True},
+    )
+    web_manager_blocked = SimpleNamespace(
+        is_superuser=False,
+        is_active=True,
+        permissions={"manage": True, "features": {"manage.agent": True}},
+    )
+    channel_member = SimpleNamespace(
+        is_superuser=False, is_active=True, authorization_id="member-1", permissions={"agent_chat": False}
+    )
+    assert agent_access_allowed(SimpleNamespace(is_superuser=True)) is True
+    assert agent_access_allowed(regular) is False
+    assert agent_access_allowed(web_manager) is True
+    assert agent_access_allowed(web_manager_blocked) is False
+    assert agent_access_allowed(channel_member) is False
+    with pytest.raises(HTTPException) as error:
+        ensure_agent_access(regular)
+    assert error.value.status_code == 403 and "未获授权" in error.value.detail
+    with pytest.raises(HTTPException) as error:
+        ensure_agent_access(channel_member)
+    assert error.value.status_code == 403 and "渠道成员" in error.value.detail
+    with pytest.raises(HTTPException):
+        asyncio.run(require_agent_access_async(regular))
+    channel_member.permissions["agent_chat"] = True
+    assert agent_access_allowed(channel_member) is True
+    assert asyncio.run(require_agent_access_async(web_manager)) is web_manager
+
+
+def test_agent_resource_access_gate(monkeypatch) -> None:
+    """
+    助手资源令牌按实时渠道授权或网页账号权限复核，失效主体返回 401 或 403。
+    """
+    from app.api.dependencies.auth import require_agent_resource_access
+
+    token = SimpleNamespace(agent_authorization_id="member-1", sub=7)
+    auth = SimpleNamespace(
+        get_user_by_id=lambda user_id: SimpleNamespace(is_superuser=True, is_active=True, authorization_id=None)
+    )
+    monkeypatch.setattr("app.api.dependencies.auth.get_channel_authorization", lambda: None)
+    with pytest.raises(HTTPException) as error:
+        require_agent_resource_access(token, auth)
+    assert error.value.status_code == 401
+
+    denied = SimpleNamespace(principal=MagicMock(side_effect=PermissionError("当前渠道成员未获授权使用 AI 助手")))
+    monkeypatch.setattr("app.api.dependencies.auth.get_channel_authorization", lambda: denied)
+    with pytest.raises(HTTPException) as error:
+        require_agent_resource_access(token, auth)
+    assert error.value.status_code == 403
+
+    allowed = SimpleNamespace(principal=MagicMock())
+    monkeypatch.setattr("app.api.dependencies.auth.get_channel_authorization", lambda: allowed)
+    assert require_agent_resource_access(token, auth) is token
+    allowed.principal.assert_called_once_with("member-1", capability="agent_chat")
+
+    web_token = SimpleNamespace(agent_authorization_id=None, sub=7)
+    regular = SimpleNamespace(is_superuser=False, is_active=True, authorization_id=None)
+    with pytest.raises(HTTPException) as error:
+        require_agent_resource_access(web_token, SimpleNamespace(get_user_by_id=lambda user_id: None))
+    assert error.value.status_code == 401
+    with pytest.raises(HTTPException) as error:
+        require_agent_resource_access(
+            web_token, SimpleNamespace(get_user_by_id=lambda user_id: SimpleNamespace(is_superuser=False, is_active=False))
+        )
+    assert error.value.status_code == 401
+    with pytest.raises(HTTPException) as error:
+        require_agent_resource_access(web_token, SimpleNamespace(get_user_by_id=lambda user_id: regular))
+    assert error.value.status_code == 403
+    granted = SimpleNamespace(
+        is_superuser=False,
+        is_active=True,
+        authorization_id=None,
+        permissions={"agent": True},
+    )
+    assert require_agent_resource_access(web_token, SimpleNamespace(get_user_by_id=lambda user_id: granted)) is web_token
+
+
+def test_web_execution_user_requires_agent_permission() -> None:
+    """
+    网页渠道的任务执行账号需为超管或具备智能助手权限，其他渠道不受影响。
+    """
+    from app.agent.identity import AgentIdentityError, require_execution_user
+
+    user = SimpleNamespace(id=7, is_active=True, is_superuser=False, notification_identity="alice-identity")
+    users = SimpleNamespace(async_get_by_id=AsyncMock(return_value=user))
+    with pytest.raises(AgentIdentityError, match="未获授权"):
+        asyncio.run(require_execution_user(users, 7, "alice-identity", channel="WebAgent"))
+    user.permissions = {"agent": True}
+    assert asyncio.run(require_execution_user(users, 7, "alice-identity", channel="WebAgent")).id == 7
+    user.permissions = None
+    assert asyncio.run(require_execution_user(users, 7, "alice-identity", channel="Telegram")).id == 7

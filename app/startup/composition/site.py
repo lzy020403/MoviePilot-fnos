@@ -46,6 +46,10 @@ from app.application.site.protocol import (
     reset_site_protocol_port,
     site_domain,
 )
+from app.application.subscription.candidates import (
+    configure_candidate_index_accelerator,
+    reset_candidate_index_accelerator,
+)
 from app.application.torrent.download import (
     TorrentHttpPort,
     TorrentRequestError,
@@ -597,12 +601,17 @@ def configure_site_access_composition() -> None:
     """
     reset_site_access_composition()
     try:
+        from app.application.site.access import site_url_access_allowed
+        from app.runtime.network import configure_site_access_policy
+
+        configure_site_access_policy(site_url_access_allowed)
         configure_site_protocol_composition()
         configure_rss_ports(
             http=cast(RssHttpPort, _RssHttpAdapter()),
             browser=cast(RssBrowserPort, _RssBrowserAdapter()),
             parser=cast(RssParserPort, _RssParserAdapter()),
         )
+        configure_candidate_index_accelerator(rust_accel)
         configure_cookie_ports(
             browser=cast(CookieBrowserPort, _CookieBrowserAdapter()),
             http=cast(CaptchaHttpPort, _CaptchaHttpAdapter()),
@@ -624,8 +633,12 @@ def reset_site_access_composition() -> None:
     """
     统一释放站点访问端口，支持重复 lifespan 与失败回滚。
     """
+    from app.runtime.network import configure_site_access_policy
+
+    configure_site_access_policy(None)
     reset_site_ports()
     reset_torrent_port()
     reset_cookie_ports()
     reset_rss_ports()
+    reset_candidate_index_accelerator()
     reset_site_protocol_composition()

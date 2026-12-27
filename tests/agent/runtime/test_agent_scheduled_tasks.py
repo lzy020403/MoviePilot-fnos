@@ -12,7 +12,7 @@ from collections.abc import Generator
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, Mock, patch
 from uuid import uuid4
 
 import pytest
@@ -25,6 +25,7 @@ from app.agent.manager import AgentManager
 from app.agent.middleware.selection import ToolSelectorMiddleware
 from app.agent.orchestrator import MoviePilotAgent
 from app.agent.session import _MessageTask
+from app.agent.tasks import AgentTaskOwner
 from app.agent.tools.factory import MoviePilotToolFactory
 from app.agent.tools.impl.agent_task import AgentTaskInput, AgentTaskTool
 from app.agent.tools.impl.send_message import SendMessageTool
@@ -45,6 +46,7 @@ from app.runtime.scheduling import TimerUtils
 from app.scheduler.facade import Scheduler
 from app.scheduler.registry import ExecutionRegistry
 from app.schemas import ScheduleInfo
+from app.schemas.exception import NotificationDeliveryError
 
 
 class _FakeAgentTaskScheduler:
@@ -228,6 +230,45 @@ def _build_tool(tool_class, user_id: str):
     return tool
 
 
+@pytest.mark.anyio
+async def test_channel_task_delivery_rejection_is_logged(monkeypatch) -> None:
+    """
+    原渠道拒绝任务失败通知时记录投递错误，并让调度结果完成收尾。
+    """
+    service = SimpleNamespace(prepare_task_result=Mock())
+    monkeypatch.setattr(
+        "app.application.security.authorization.get_channel_authorization",
+        Mock(return_value=service),
+    )
+    run = SimpleNamespace(
+        name="定时检查",
+        execution_authorization_id="authorization-id",
+        execution_user_id=7,
+        execution_user_identity="user@example.test",
+        original_chat_id="group:origin",
+    )
+    message = object()
+    prepare_result = AsyncMock(return_value=message)
+    monkeypatch.setattr("app.agent.tools.base.run_agent_blocking", prepare_result)
+    error = NotificationDeliveryError("平台拒绝投递")
+    post_message = AsyncMock(side_effect=error)
+    monkeypatch.setattr(
+        "app.agent.tasks.AgentChain",
+        lambda: SimpleNamespace(async_post_message=post_message),
+    )
+    log_error = Mock()
+    monkeypatch.setattr("app.agent.tasks.logger.error", log_error)
+
+    await AgentTaskOwner._report_channel_task_failure(run, "执行失败")
+
+    prepare_result.assert_awaited_once_with(
+        "db", service.prepare_task_result, ANY, "authorization-id", 7, "user@example.test",
+        origin_chat_id="group:origin",
+    )
+    post_message.assert_awaited_once_with(message)
+    log_error.assert_called_once_with("定时任务结果通知投递失败：平台拒绝投递")
+
+
 def test_timer_utils_validates_date_and_cron_triggers() -> None:
     """
     自主任务时间工具应规范化单次时间并校验五段 cron。
@@ -255,6 +296,57 @@ def test_timer_utils_validates_date_and_cron_triggers() -> None:
             trigger_value="30 20 * *",
             timezone_name=settings.TZ,
         )
+
+
+def test_cron_weekday_uses_standard_crontab_numbering() -> None:
+    """
+    标准 crontab 的数字星期以 0/7=周日、1=周一 开头，需在 APScheduler 边界正确换算。
+
+    回归 #8050：原先直接透传给 CronTrigger.from_crontab，导致数字星期整体
+    错位一天且标准的 7（周日）被判越界。
+    """
+    from app.runtime.scheduling import _standard_cron_weekday_to_apscheduler
+
+    assert _standard_cron_weekday_to_apscheduler("0 9 * * 1") == "0 9 * * mon"
+    assert _standard_cron_weekday_to_apscheduler("0 9 * * 0") == "0 9 * * sun"
+    assert _standard_cron_weekday_to_apscheduler("0 9 * * 7") == "0 9 * * sun"
+    assert _standard_cron_weekday_to_apscheduler("0 9 * * 1,3") == "0 9 * * mon,wed"
+    assert _standard_cron_weekday_to_apscheduler("0 9 * * 1-5") == (
+        "0 9 * * mon,tue,wed,thu,fri"
+    )
+    assert _standard_cron_weekday_to_apscheduler("0 9 * * 0,7") == "0 9 * * sun"
+    assert _standard_cron_weekday_to_apscheduler("0 9 * * mon") == "0 9 * * mon"
+    assert _standard_cron_weekday_to_apscheduler("0 9 * * *") == "0 9 * * *"
+    assert _standard_cron_weekday_to_apscheduler("0 9 * *") == "0 9 * *"
+
+    # normalize 接受标准的 7，且存储/展示仍保留用户填写的标准表达式。
+    normalized_type, normalized_value = TimerUtils.normalize_schedule_trigger(
+        trigger_type="cron",
+        trigger_value="0 9 * * 7",
+        timezone_name="Asia/Shanghai",
+    )
+    assert normalized_type == "cron" and normalized_value == "0 9 * * 7"
+
+    # 以 2026-12-22（周二）12:00 Asia/Shanghai 为基准核对下次触发日。
+    tz = pytz.timezone("Asia/Shanghai")
+    now = datetime(2026, 12, 22, 12, 0, tzinfo=tz)
+    expected = {
+        "0 9 * * 1": "2026-12-28 Monday",   # 周一
+        "0 9 * * 0": "2026-12-27 Sunday",   # 周日
+        "0 9 * * 7": "2026-12-27 Sunday",    # 7 也是周日
+        "0 9 * * 1,3": "2026-12-23 Wednesday",  # 周一/周三，最近为周三
+        "0 9 * * 1-5": "2026-12-23 Wednesday",
+        "0 9 * * 0-6": "2026-12-23 Wednesday",
+        "0 9 * * mon": "2026-12-28 Monday",
+    }
+    for expression, wanted in expected.items():
+        next_run = TimerUtils.get_schedule_next_run_time(
+            trigger_type="cron",
+            trigger_value=expression,
+            timezone_name="Asia/Shanghai",
+            now=now,
+        )
+        assert next_run.strftime("%Y-%m-%d %A") == wanted, expression
 
 
 def test_agent_task_tool_is_registered_with_action_schema() -> None:

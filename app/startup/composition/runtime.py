@@ -191,9 +191,11 @@ def compose_runtime(inputs: RuntimeInputs) -> RuntimeComposition:
     """
     # 领域 Runtime 的具体持久化投影只在组合阶段解析，保持模块冷导入合同。
     from app.adapters.system.registration import probe_local_entry
+    from app.db.adapters.annualreport import SessionAnnualReportRepository
     from app.db.adapters.history.download import SessionDownloadHistoryRepository
     from app.db.adapters.history.registration import TransferRegistrationScopeFactory
     from app.db.adapters.history.transfer import SessionTransferHistoryRepository
+    from app.db.adapters.mediaserverfavorite import mediaserver_favorite_scope
     from app.db.adapters.outbox import (
         SqlAlchemyAsyncOutboxDispatchStore,
         SqlAlchemyAsyncOutboxStager,
@@ -201,6 +203,7 @@ def compose_runtime(inputs: RuntimeInputs) -> RuntimeComposition:
     from app.db.adapters.site import SessionSiteRepository
     from app.db.adapters.subscription import (
         SessionSubscriptionHistoryRepository,
+        SessionSubscriptionOwnershipRepository,
         SessionSubscriptionRepository,
     )
     from app.db.adapters.subscriptionactivity import TransactionalSubscriptionActivityRepository
@@ -229,6 +232,7 @@ def compose_runtime(inputs: RuntimeInputs) -> RuntimeComposition:
         system_config=inputs.authentication.system_config,
         passkey=inputs.authentication.passkey,
         widget_scope=inputs.authentication.widget_scope,
+        mcp_key_scope=inputs.authentication.mcp_key_scope,
     )
     async_rule_scope = partial(
         async_rule_group_mutation_scope,
@@ -262,6 +266,8 @@ def compose_runtime(inputs: RuntimeInputs) -> RuntimeComposition:
             transfer_execution_repository=dependencies.transfer_execution,
             registration_scope=TransferRegistrationScopeFactory(SessionFactory),
             registration_local_entry=partial(probe_local_entry, entry_factory=LocalRegistrationEntry),
+            annual_report_repository=cast(RepositoryFactory, SessionAnnualReportRepository),
+            media_server_favorite_scope=partial(mediaserver_favorite_scope, SessionFactory),
         ),
         site=SiteRuntime(
             repository=SessionSiteRepository,
@@ -271,6 +277,7 @@ def compose_runtime(inputs: RuntimeInputs) -> RuntimeComposition:
             async_session=get_async_db,
             repository=SessionSubscriptionRepository,
             history_repository=SessionSubscriptionHistoryRepository,
+            ownership_repository=SessionSubscriptionOwnershipRepository,
             execution_status_repository=SessionSubscriptionExecutionStatusRepository,
             search_repository=dependencies.subscription_search,
             activity_repository=TransactionalSubscriptionActivityRepository(SessionFactory, async_session_scope),

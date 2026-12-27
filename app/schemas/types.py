@@ -378,6 +378,8 @@ class ChainEventType(Enum):
     MediaRecognize = "media.recognize"
     # 音乐媒体识别：原生识别未取得远端身份时，插件按已知要素匹配补充音乐媒体信息
     MusicMediaRecognize = "music.media.recognize"
+    # 音乐身份解析：无手选/下载身份时，插件可提供 MusicBrainz 发行身份，宿主据此做原生逐曲对位
+    MusicIdentityResolve = "music.identity.resolve"
     # 认证验证
     AuthVerification = "auth.verification"
     # 认证拦截
@@ -434,8 +436,12 @@ class SystemConfigKey(Enum):
     DanmakuBindings = "DanmakuBindings"
     # 消息通知配置
     Notifications = "Notifications"
+    # 共享渠道连接、通知路由和交互策略的原子配置快照。
+    ChannelSettings = "ChannelSettings"
     # App 中心推送自动接入的内部凭据状态；按服务地址隔离，不通过通知渠道配置下发
     AppPushCredentials = "AppPushCredentials"
+    # 管理员在官方 App 中明确确认的原生通行密钥实例入口
+    NativePasskeyInstanceUrls = "NativePasskeyInstanceUrls"
     # 通知场景开关设置
     NotificationSwitchs = "NotificationSwitchs"
     # 目录配置
@@ -446,12 +452,18 @@ class SystemConfigKey(Enum):
     Storages = "Storages"
     # 搜索站点范围
     IndexerSites = "IndexerSites"
+    # 音乐资源搜索站点范围，留空时使用全部支持音乐的启用站点
+    MusicIndexerSites = "MusicIndexerSites"
     # 订阅站点范围
     RssSites = "RssSites"
+    # 音乐订阅站点范围，留空时使用全部支持音乐的启用站点
+    MusicRssSites = "MusicRssSites"
     # 自定义制作组/字幕组
     CustomReleaseGroups = "CustomReleaseGroups"
     # 自定义占位符
     Customization = "Customization"
+    # 内容变体识别词（加更、纯享、抢鲜、花絮等独立内容体）
+    ContentVariantRules = "ContentVariantRules"
     # 自定义识别词
     CustomIdentifiers = "CustomIdentifiers"
     # 集数定位规则词表
@@ -505,7 +517,7 @@ class SystemConfigKey(Enum):
     GithubAuth = "GithubAuth"
     # AI智能体外部MCP服务器配置
     AIAgentMcpServers = "AIAgentMcpServers"
-    # 通知消息格式模板
+    # 通知文字模板对象；键为四个通知场景、pluginMessage 或 pluginMessage:<插件ID>，值仅 title/text/rich_message，省略继承默认，空字符串清空；插件覆盖与 pluginMessage 逐字段合并；保存必须携带 expected_revision
     NotificationTemplates = "NotificationTemplates"
     # 通知中心清理时间
     NotificationClearBefore = "NotificationClearBefore"
@@ -586,6 +598,8 @@ class ContentType(str, Enum):
     OrganizeSuccess = "organizeSuccess"
     # 下载开始(添加下载任务成功)
     DownloadAdded = "downloadAdded"
+    # 声明了通知类型的插件通知，按通用插件模板及该插件的覆盖生成文字
+    PluginMessage = "pluginMessage"
 
 
 # 通知渠道
@@ -908,6 +922,16 @@ class ScrapingPolicy(NameValueEnum):
     OVERWRITE = "覆盖"
     # 质量升级
     UPGRADE = "质量升级"
+
+    @staticmethod
+    def normalize(value: object) -> object:
+        """
+        把旧设置合同的覆盖别名转为当前策略名，保留布尔配置供调用方按历史语义处理。
+
+        :param value: 持久化或待写入的策略值
+        :return: 与运行时枚举和客户端一致的策略值
+        """
+        return "overwrite" if value == "always" else value
 
 
 # 刮削目标类型

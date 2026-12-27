@@ -23,9 +23,14 @@ class _Plugin(SimpleNamespace):
 
     def __init__(self, enabled=True, **hooks):
         """
-        保存启用状态、插件名称和 hook 实现。
+        保存启用状态、插件名称、源插件标识、图标和 hook 实现。
         """
-        super().__init__(plugin_name=hooks.pop("plugin_name", "测试插件"), **hooks)
+        super().__init__(
+            plugin_name=hooks.pop("plugin_name", "测试插件"),
+            plugin_source_id=hooks.pop("plugin_source_id", None),
+            plugin_icon=hooks.pop("plugin_icon", None),
+            **hooks,
+        )
         self._enabled = enabled
 
     def get_state(self):
@@ -193,7 +198,13 @@ def test_projection_serializes_public_media_source_sdk_model():
     )
 
 
-def test_projection_isolates_one_plugin_hook_failure():
+@pytest.mark.parametrize("hook,method,healthy,expected", [
+    ("get_service", "services", [{"id": "healthy"}], [{"id": "healthy"}]),
+    ("get_module", "modules", {"message_parser": "handler"}, {("Healthy", "测试插件"): {"message_parser": "handler"}}),
+    ("get_api", "apis", [{"path": "/items"}], [{"path": "/Healthy/items"}]),
+    ("get_api", "apis", [{"path": "/items", "auth": "apikey"}], [{"path": "/Healthy/items", "auth": "apikey"}]),
+])
+def test_projection_isolates_one_plugin_hook_failure(hook, method, healthy, expected):
     """
     单个插件 hook 失败只记日志，不阻断其他插件投影。
     """
@@ -208,13 +219,13 @@ def test_projection_isolates_one_plugin_hook_failure():
 
     projection = PluginProjection(
         {
-            "Broken": _Plugin(get_service=fail),
-            "Healthy": _Plugin(get_service=lambda: [{"id": "healthy"}]),
+            "Broken": _Plugin(**{hook: fail}),
+            "Healthy": _Plugin(**{hook: lambda: healthy}),
         },
         log=log,
     )
 
-    assert projection.services() == [{"id": "healthy"}]
+    assert getattr(projection, method)() == expected
     assert errors and "Broken" in errors[0]
 
 
@@ -395,7 +406,7 @@ def test_projection_exposes_source_identity_for_virtual_frontend_instance():
 
 def test_projection_normalizes_sidebar_and_dashboard_metadata():
     """
-    侧栏和仪表板元数据在投影层完成校验、排序与兼容默认值。
+    侧栏和仪表板元数据在投影层完成校验、排序与管理员默认权限。
     """
     plugin = _Plugin(
         get_render_mode=lambda: ("vue", "dist"),
@@ -416,7 +427,7 @@ def test_projection_normalizes_sidebar_and_dashboard_metadata():
         "title": "测试插件",
         "icon": "mdi-puzzle",
         "section": "system",
-        "permission": None,
+        "permission": "admin",
         "order": 3,
     }]
     assert projection.dashboard_metadata() == [{
@@ -424,6 +435,27 @@ def test_projection_normalizes_sidebar_and_dashboard_metadata():
         "name": "状态",
         "key": "status",
     }]
+
+
+def test_projection_preserves_plugin_sidebar_permissions():
+    """
+    侧栏入口保留插件声明的权限，未声明权限时仅超级管理员可见。
+    """
+    plugin = _Plugin(
+        get_render_mode=lambda: ("vue", "dist"),
+        get_sidebar_nav=lambda: [
+            {"nav_key": "admin", "permission": "admin"},
+            {"nav_key": "manage", "permission": "manage"},
+            {"nav_key": "open"},
+        ],
+    )
+    projection = PluginProjection({"Demo": plugin})
+
+    assert [item["permission"] for item in projection.sidebar()] == [
+        "admin",
+        "manage",
+        "admin",
+    ]
 
 
 def test_projection_widget_metadata_merges_declared_and_dashboard_fallbacks():
@@ -632,3 +664,57 @@ def test_projection_widget_data_supports_explicit_hooks_and_vuetify_or_vue_fallb
 
     assert projection.widget_data("EmptyDash") is None
     assert projection.widget_data("Plain") is None
+
+
+def test_notification_types_dedupe_clones_and_isolate_declaration_errors() -> None:
+    """
+    通知类型按源插件去重并由本体提供名称，未启用插件也会列出，单个插件的异常或非法项只跳过自身。
+    """
+    from app.schemas.message import PluginNotificationType
+
+    pause = PluginNotificationType(type="pause", name="暂停")
+    clone = _Plugin(
+        plugin_name="分身", plugin_source_id="Assistant",
+        get_notification_types=lambda: [PluginNotificationType(type="other", name="分身类型")],
+    )
+    source = _Plugin(
+        enabled=False, plugin_name="订阅助手", plugin_icon="assistant.png",
+        get_notification_types=lambda: [pause, {"type": "dict"}, PluginNotificationType(type="pause", name="重复")],
+    )
+
+    def broken():
+        """
+        模拟声明钩子读取外部状态失败。
+        """
+        raise RuntimeError("boom")
+
+    projection = PluginProjection({
+        "AssistantCopy": clone, "Assistant": source,
+        "Broken": _Plugin(get_notification_types=broken), "Empty": _Plugin(get_notification_types=lambda: None),
+    })
+    entries = projection.notification_types()
+    assert [(entry.plugin_id, entry.plugin_name, entry.plugin_icon) for entry in entries] == [
+        ("Assistant", "订阅助手", "assistant.png"),
+    ]
+    assert entries[0].types == (pause,)
+
+
+def test_notification_types_normalize_plugin_display_attributes() -> None:
+    """
+    插件名称不是非空字符串时用插件 ID 展示，图标不是字符串时视为无图标。
+    """
+    from app.schemas.message import PluginNotificationType
+
+    def declared():
+        """
+        声明一个合法的通知类型。
+        """
+        return [PluginNotificationType(type="summary", name="汇总")]
+
+    projection = PluginProjection({
+        "Nameless": _Plugin(plugin_name=None, plugin_icon=1, get_notification_types=declared),
+        "Named": _Plugin(plugin_name="已命名", plugin_icon=b"x", get_notification_types=declared),
+    })
+    assert [(entry.plugin_id, entry.plugin_name, entry.plugin_icon) for entry in projection.notification_types()] == [
+        ("Named", "已命名", None), ("Nameless", "Nameless", None),
+    ]

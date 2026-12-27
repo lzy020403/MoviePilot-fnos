@@ -12,6 +12,7 @@ from app.application.classification.reference import (
     apply_persisted_classification_snapshot,
     effective_classification_snapshot,
 )
+from app.application.storage import StorageModuleCallPolicy, StorageSnapshot
 from app.application.transfer.execution import (
     TransferExecutionConflictError,
     TransferExecutionOutcome,
@@ -22,6 +23,8 @@ from app.application.transfer.execution import (
     TransferPlanningRejectedError,
     TransferStepResult,
 )
+from app.application.transfer.feedback import TransferFailureStage
+from app.application.transfer.storage import TransferStorageCallPolicy
 from app.application.transfer.workflow import (
     TransferLeaseLostError,
     TransferPlanCheckpoint,
@@ -37,6 +40,7 @@ from app.domain.meta.metaanime import MetaAnime
 from app.domain.meta.metabase import MetaBase
 from app.domain.meta.metamusic import MetaMusic
 from app.domain.meta.metavideo import MetaVideo
+from app.runtime.invocation import module_provider_call_policy
 from app.runtime.log import logger
 from app.schemas.event import StorageOperSelectionEventData
 from app.schemas.file import FileItem
@@ -50,8 +54,35 @@ from app.schemas.types import (
 )
 
 from .checkpoint import build_planning_rejection_checkpoint, restore_planned_task
-from .execution import _DurableTransferStepRunner, _TransferRetryExhausted
+from .execution import (
+    _DurableTransferStepRunner,
+    _TransferManualReviewRequired,
+    _TransferRetryDeferred,
+    _TransferRetryExhausted,
+)
 from .music import music_planning_input
+
+# 旧同步 ABI 兼容壳在控制流异常下返回的非终态说明。
+_LEGACY_RETRY_DEFERRED_MESSAGE = "整理步骤暂时失败，已转入后台自动重试"
+_LEGACY_MANUAL_REVIEW_MESSAGE = "整理任务已转入人工复核，请打开整理队列查看详情"
+_LEGACY_GENERIC_FAILURE_MESSAGE = "整理失败，请稍后重试"
+
+
+def _legacy_compat_failure_message(error: Exception) -> str:
+    """
+    把 durable 执行控制流异常翻译为旧同步 ABI 的面向调用方说明。
+
+    延迟重试与人工复核不是确定性失败：持久调度器已经登记退避或复核状态，
+    后台恢复会继续收敛，不能用通用“整理失败，请稍后重试”误导旧插件据此推送失败通知。
+
+    :param error: 兼容壳捕获到的执行异常
+    :return: 可直接写入 ``TransferInfo.message`` 的说明文案
+    """
+    if isinstance(error, _TransferManualReviewRequired):
+        return _LEGACY_MANUAL_REVIEW_MESSAGE
+    if isinstance(error, _TransferRetryDeferred):
+        return _LEGACY_RETRY_DEFERRED_MESSAGE
+    return _LEGACY_GENERIC_FAILURE_MESSAGE
 
 
 class TransferPlanningOwner(_TransferOwnerBase):
@@ -94,6 +125,16 @@ class TransferPlanningOwner(_TransferOwnerBase):
         }
         if isinstance(task.meta, MetaMusic):
             options["music_cue_enable"] = music_cue_enabled()
+        episode_rules = {
+            "episode_format": task.episode_format,
+            "episode_detail": task.episode_detail,
+            "episode_offset": task.episode_offset,
+            "episode_part": task.episode_part,
+        }
+        if any(value is not None for value in episode_rules.values()):
+            options.update(episode_rules)
+        if task.storage_snapshot is not None and task.storage_snapshot.has_remote_instances:
+            options["_storage_identity"] = task.storage_snapshot.to_payload()
         return TransferPlanningInput(
             source_fileitem=self._TransferChain__json_snapshot(task.fileitem),
             meta=self._TransferChain__json_snapshot(task.meta),
@@ -199,18 +240,30 @@ class TransferPlanningOwner(_TransferOwnerBase):
             restore_media=self._TransferChain__restore_mediainfo_snapshot,
         )
 
-    def _TransferChain__select_storage_oper(self, storage: Optional[str]) -> Any:
+    def _TransferChain__select_storage_oper(
+        self, storage: Optional[str], *, snapshot: Optional[StorageSnapshot] = None,
+    ) -> Any:
         """
-        按冻结存储标识请求插件存储适配器，未接管时返回空值。
+        按冻结引用请求插件适配器；旧插件只接管首实例，后续实例必须声明支持或明确绑定。
         """
-        event_data = StorageOperSelectionEventData(storage=storage)
-        event = self.eventmanager.send_event(
-            ChainEventType.StorageOperSelection,
-            event_data,
+        if not storage:
+            return None
+        policy = StorageModuleCallPolicy(storage, snapshot=snapshot)
+        if not policy.is_valid:
+            return None
+        event_data = StorageOperSelectionEventData(
+            storage=policy.storage_type if policy.is_primary else policy.storage_id,
+            storage_id=policy.storage_id,
+            storage_type=policy.storage_type,
         )
+        with policy.reference_scope():
+            event = self.eventmanager.send_event(
+                ChainEventType.StorageOperSelection,
+                event_data,
+            )
         if event and event.event_data:
             resolved = event.event_data
-            return resolved.storage_oper
+            return policy.bind_operator(resolved.storage_oper)
         return None
 
     def _TransferChain__record_uncheckpointed_failure(
@@ -580,6 +633,8 @@ class TransferPlanningOwner(_TransferOwnerBase):
             return self._TransferChain__execute_planning_rejection(task, checkpoint)
 
         step_runner = self._TransferChain__build_durable_step_runner(task, checkpoint)
+        # 初值覆盖无 provider 情形；回执追加最终状态，避免把“全部跳过”当成已清理。
+        provider_cleanup_states = [False]
         try:
             legacy_result = self._TransferChain__execute_legacy_transfer_providers(
                 task,
@@ -587,6 +642,7 @@ class TransferPlanningOwner(_TransferOwnerBase):
                 source_oper=source_oper,
                 target_oper=target_oper,
                 step_runner=step_runner,
+                on_cleanup_state=provider_cleanup_states.append,
             )
         except _TransferRetryExhausted as error:
             assert error.snapshot.checkpoint is not None
@@ -613,7 +669,7 @@ class TransferPlanningOwner(_TransferOwnerBase):
                         source_oper=source_oper,
                         classification_snapshot=checkpoint.classification_snapshot,
                     ),
-                    pre_execution_cleanup_completed=True,
+                    pre_execution_cleanup_completed=provider_cleanup_states[-1],
                 )
                 checkpoint = self._TransferChain__persist_transfer_checkpoint(
                     task,
@@ -752,6 +808,7 @@ class TransferPlanningOwner(_TransferOwnerBase):
             source_oper: Any,
             target_oper: Any,
             step_runner: Optional[_DurableTransferStepRunner] = None,
+            on_cleanup_state: Optional[Callable[[bool], None]] = None,
     ) -> Optional[TransferInfo]:
         """
         在 checkpoint 提交后按冻结身份执行旧插件 transfer provider。
@@ -793,32 +850,45 @@ class TransferPlanningOwner(_TransferOwnerBase):
             TmdbEpisode.model_validate(item)
             for item in invocation.episodes_info
         ]
+        storage_policy = TransferStorageCallPolicy(
+            str(invocation.fileitem.get("storage") or "local"),
+            invocation.target_storage or task.target_storage or str(invocation.fileitem.get("storage") or "local"),
+            snapshot=task.storage_snapshot,
+        )
+        cleanup_completed = False
+
+        def prepare_provider_execution() -> None:
+            """
+            只有真实调用提供方前才清理，并将完成状态随回执保存。
+            """
+            nonlocal cleanup_completed
+            self._TransferChain__prepare_legacy_provider_execution(checkpoint=checkpoint)
+            cleanup_completed = True
 
         def invoke_provider_sequence() -> Optional[TransferInfo]:
             """
             按冻结顺序调用旧 provider，并校验其兼容返回类型。
             """
-            result = self._module_dispatcher.execute_frozen_plugin_providers(
-                "transfer",
-                providers,
-                before_invoke=lambda: self._TransferChain__prepare_legacy_provider_execution(
-                    checkpoint=checkpoint
-                ),
-                fileitem=FileItem.model_validate(invocation.fileitem),
-                meta=provider_meta,
-                mediainfo=provider_mediainfo,
-                target_directory=target_directory,
-                target_storage=invocation.target_storage,
-                target_path=(Path(invocation.target_path) if invocation.target_path else None),
-                transfer_type=invocation.transfer_type,
-                scrape=invocation.scrape,
-                library_type_folder=invocation.library_type_folder,
-                library_category_folder=invocation.library_category_folder,
-                episodes_info=provider_episodes,
-                source_oper=source_oper,
-                target_oper=target_oper,
-                preview=invocation.preview,
-            )
+            with storage_policy.reference_scope(), module_provider_call_policy(storage_policy):
+                result = self._module_dispatcher.execute_frozen_plugin_providers(
+                    "transfer",
+                    providers,
+                    before_invoke=prepare_provider_execution,
+                    fileitem=FileItem.model_validate(invocation.fileitem),
+                    meta=provider_meta,
+                    mediainfo=provider_mediainfo,
+                    target_directory=target_directory,
+                    target_storage=invocation.target_storage,
+                    target_path=(Path(invocation.target_path) if invocation.target_path else None),
+                    transfer_type=invocation.transfer_type,
+                    scrape=invocation.scrape,
+                    library_type_folder=invocation.library_type_folder,
+                    library_category_folder=invocation.library_category_folder,
+                    episodes_info=provider_episodes,
+                    source_oper=source_oper,
+                    target_oper=target_oper,
+                    preview=invocation.preview,
+                )
             if result is not None and not isinstance(result, TransferInfo):
                 raise TypeError("旧插件 transfer provider 返回了不支持的结果类型")
             return result
@@ -830,13 +900,17 @@ class TransferPlanningOwner(_TransferOwnerBase):
             result = invoke_provider_sequence()
             return TransferStepResult(payload={
                 "handled": result is not None,
+                "cleanup_completed": cleanup_completed,
                 "transferinfo": (
                     result.model_dump(mode="json") if result is not None else None
                 ),
             })
 
         if step_runner is None:
-            return invoke_provider_sequence()
+            result = invoke_provider_sequence()
+            if on_cleanup_state is not None:
+                on_cleanup_state(cleanup_completed)
+            return result
         provider_result = step_runner.run(
             phase="provider",
             kind="legacy_transfer_provider_sequence",
@@ -852,6 +926,8 @@ class TransferPlanningOwner(_TransferOwnerBase):
                 }),
             ),
         )
+        if on_cleanup_state is not None:
+            on_cleanup_state(provider_result.payload.get("cleanup_completed", True) is True)
         if not provider_result.payload.get("handled"):
             return None
         payload = provider_result.payload.get("transferinfo")
@@ -953,11 +1029,28 @@ class TransferPlanningOwner(_TransferOwnerBase):
                 target_oper=target_oper,
             )
         except Exception as error:
-            logger.error(f"旧整理兼容命令执行失败：{error}")
+            message = _legacy_compat_failure_message(error)
+            if isinstance(
+                error,
+                (_TransferRetryDeferred, _TransferManualReviewRequired),
+            ):
+                # 非终态控制流：持久调度器已登记重试/复核，释放租约后由后台恢复收敛，
+                # 不能记录为确定性执行错误，也不能返回通用失败文案让旧插件误报。
+                logger.warning(f"旧整理兼容命令转入持久调度：{error}")
+            else:
+                logger.error(f"旧整理兼容命令执行失败：{error}")
             self._TransferChain__release_task_claim(task, error=str(error))
             return TransferInfo(
                 success=False,
-                message="整理失败，请稍后重试",
+                message=message,
+                failure_stage=(
+                    TransferFailureStage.EXECUTION.value
+                    if isinstance(
+                        error,
+                        (_TransferRetryDeferred, _TransferManualReviewRequired),
+                    )
+                    else None
+                ),
                 fileitem=fileitem,
                 fail_list=[path for path in [fileitem.path] if path],
                 transfer_type=transfer_type,

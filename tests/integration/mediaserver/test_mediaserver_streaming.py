@@ -17,6 +17,7 @@ from starlette.datastructures import URL
 from starlette.requests import Request
 
 from app.adapters import mediastream
+from app.api.dependencies.auth import get_current_active_user
 from app.api.endpoints import mediaserver
 from app.chain.mediaserver import MediaServerChain
 from app.schemas.mediaserver import MediaServerItem, MediaServerPlayItem, MediaServerSeasonInfo
@@ -203,7 +204,7 @@ def test_file_stream_ticket_route_mounts_only_the_selected_local_file(
     current_user_id = [17]
     app = FastAPI()
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
-    app.dependency_overrides[mediaserver.get_current_active_manage_user] = lambda: current_user
+    app.dependency_overrides[get_current_active_user] = lambda: current_user
     app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=current_user_id[0])
     app.dependency_overrides[mediaserver.verify_resource_token] = lambda: TokenPayload(sub=current_user_id[0])
 
@@ -247,7 +248,7 @@ def test_audio_file_ticket_mounts_matching_lrc_and_range_stream(
     current_user = SimpleNamespace(id=17, is_superuser=True, permissions={})
     app = FastAPI()
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
-    app.dependency_overrides[mediaserver.get_current_active_manage_user] = lambda: current_user
+    app.dependency_overrides[get_current_active_user] = lambda: current_user
     app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=17)
     app.dependency_overrides[mediaserver.verify_resource_token] = lambda: TokenPayload(sub=17)
 
@@ -473,7 +474,7 @@ def test_local_strm_ticket_returns_client_direct_url_while_proxy_blocks_unconfig
     current_user = SimpleNamespace(id=17, is_superuser=True, permissions={})
     app = FastAPI()
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
-    app.dependency_overrides[mediaserver.get_current_active_manage_user] = lambda: current_user
+    app.dependency_overrides[get_current_active_user] = lambda: current_user
     app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=17)
     app.dependency_overrides[mediaserver.verify_resource_token] = lambda: TokenPayload(sub=17)
 
@@ -766,6 +767,9 @@ def test_audio_file_stream_exposes_standard_mime_and_progressive_chunks(
     assert head_resp.headers["content-length"] == str(len(payload))
 
     async def collect(resp) -> list[bytes]:
+        """
+        完整读取异步响应流，用于验证空 HEAD 响应及渐进分块。
+        """
         return [chunk async for chunk in resp.body_iterator]
 
     assert asyncio.run(collect(head_resp)) == []
@@ -789,7 +793,7 @@ def test_stream_route_supports_head_and_range_for_local_audio_ticket(
     current_user = SimpleNamespace(id=19, is_superuser=True, permissions={})
     app = FastAPI()
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
-    app.dependency_overrides[mediaserver.get_current_active_manage_user] = lambda: current_user
+    app.dependency_overrides[get_current_active_user] = lambda: current_user
     app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=19)
     app.dependency_overrides[mediaserver.verify_resource_token] = lambda: TokenPayload(sub=19)
 
@@ -827,15 +831,28 @@ def test_remote_storage_smb_and_http_progressive_stream_tickets(
     monkeypatch.setattr(mediaserver, "_ensure_manage_storage_item", lambda fileitem, _user: fileitem)
 
     class _FakeStorageChain:
+        """
+        隔离远端存储 I/O，提供 SMB 句柄与 OpenList 直链两类流能力。
+        """
+
         def supports_file_stream(self, storage: str) -> bool:
+            """
+            仅声明本用例覆盖的两个旧存储类型。
+            """
             return storage in {"smb", "alist"}
 
         def get_file_stream_url(self, fileitem):
+            """
+            返回 OpenList 的固定直链及请求头，其他类型没有直链。
+            """
             if fileitem.storage == "alist":
                 return ("https://cdn.example.com/movie.mp4", {"Referer": "https://alist.example.com/"})
             return None
 
         def open_file_stream(self, fileitem):
+            """
+            为 SMB 提供可定位的内存文件句柄及长度。
+            """
             if fileitem.storage == "smb":
                 return io.BytesIO(payload), len(payload)
             return None
@@ -855,7 +872,7 @@ def test_remote_storage_smb_and_http_progressive_stream_tickets(
     current_user = SimpleNamespace(id=21, is_superuser=True, permissions={})
     app = FastAPI()
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
-    app.dependency_overrides[mediaserver.get_current_active_manage_user] = lambda: current_user
+    app.dependency_overrides[get_current_active_user] = lambda: current_user
     app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=21)
     app.dependency_overrides[mediaserver.verify_resource_token] = lambda: TokenPayload(sub=21)
 
@@ -912,6 +929,7 @@ def test_smb_open_file_stream_branches(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     import io
     import sys
+    import threading
     import types
 
     from app.modules.filemanager.storages.smb import SMB
@@ -919,13 +937,15 @@ def test_smb_open_file_stream_branches(monkeypatch: pytest.MonkeyPatch) -> None:
 
     storage = SMB.__new__(SMB)
     storage._connected = False  # noqa: SLF001
+    storage._connection_lock = threading.RLock()  # noqa: SLF001
     monkeypatch.setattr(storage, "_check_connection", lambda: None)
+    monkeypatch.setattr(storage, "_connection_options", lambda: {"connection_cache": {}})
     monkeypatch.setattr(storage, "_normalize_path", lambda p: f"\\\\nas\\share\\{p.lstrip('/')}")
 
     fake_stream = io.BytesIO(b"hello-smb")
     fake_smbclient = types.SimpleNamespace(
-        stat=lambda _p: SimpleNamespace(st_size=9),
-        open_file=lambda _p, mode="rb", share_access=None: (
+        stat=lambda _p, **_connection: SimpleNamespace(st_size=9),
+        open_file=lambda _p, mode="rb", share_access=None, **_connection: (
             fake_stream if mode == "rb" and share_access == "rwd" else None
         ),
     )
@@ -936,7 +956,10 @@ def test_smb_open_file_stream_branches(monkeypatch: pytest.MonkeyPatch) -> None:
     result = storage.open_file_stream(FileItem(storage="smb", type="file", path="/movies/a.mp4", name="a.mp4"))
     assert result == (fake_stream, 9)
 
-    def _boom(_p: str):
+    def _boom(_p: str, **_connection):
+        """
+        模拟携带实例连接参数的 SDK 查询失败。
+        """
         raise OSError("smb broken")
 
     monkeypatch.setitem(
@@ -985,6 +1008,9 @@ def test_open_upstream_stream_retries_self_signed_tls_only_for_configured_hosts(
     insecure_client = Mock(get_stream=Mock(return_value=ok_ctx))
 
     def fake_request_utils(**kwargs):
+        """
+        按 TLS 校验设置提供严格失败或内网兼容成功的请求边界。
+        """
         return strict_client if kwargs.get("verify", True) else insecure_client
 
     monkeypatch.setattr(mediastream, "RequestUtils", fake_request_utils)
@@ -1048,3 +1074,140 @@ def test_stream_info_returns_chapters_for_selected_version(
     assert [chapter["start_ms"] for chapter in chapters] == expected
     assert all(chapter["image_url"] is None for chapter in chapters)
     chain.item_detail.assert_called_once_with(server="Emby", item_id="episode", username="reader")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect_stage", ["before_first_chunk", "mid_stream"])
+async def test_seekable_stream_response_closes_handle_on_disconnect(disconnect_stage: str) -> None:
+    """
+    可定位流在首块发出前或流中途断开时，必须在 ASGI 退出前确定性关闭句柄且只关闭一次。
+    """
+    from starlette.requests import ClientDisconnect
+
+    close_count = 0
+
+    class _TrackedStream:
+        """
+        记录关闭次数并提供两块内容的受控可读流。
+        """
+
+        def __init__(self) -> None:
+            """
+            初始化两段测试分片状态。
+            """
+            self._reads = 0
+
+        def seek(self, _offset: int) -> None:
+            """
+            忽略定位偏移，满足可定位流协议。
+            """
+
+        def read(self, _size: int) -> bytes:
+            """
+            依次返回两块非空数据后结束。
+            """
+            self._reads += 1
+            if self._reads <= 2:
+                return b"abcd"
+            return b""
+
+        def close(self) -> None:
+            """
+            统计底层句柄关闭次数。
+            """
+            nonlocal close_count
+            close_count += 1
+
+    response = mediastream._seekable_stream_response(_TrackedStream(), 8, "demo.mp4", None)
+    scope = {"type": "http", "asgi": {"spec_version": "2.4"}}
+
+    async def receive() -> dict[str, str]:
+        """
+        不主动推送断开事件的占位接收回调。
+        """
+        return {"type": "http.request"}
+
+    sent_body_chunks = 0
+
+    async def send(message: dict[str, object]) -> None:
+        """
+        按测试阶段在响应头或首块正文阶段模拟客户端断开。
+        """
+        nonlocal sent_body_chunks
+        if disconnect_stage == "before_first_chunk" and message["type"] == "http.response.start":
+            raise OSError("client disconnected before headers")
+        if disconnect_stage == "mid_stream" and message["type"] == "http.response.body":
+            sent_body_chunks += 1
+            raise OSError("client aborted mid-stream")
+
+    with pytest.raises(ClientDisconnect):
+        await response(scope, receive, send)
+
+    assert close_count == 1
+    if disconnect_stage == "mid_stream":
+        assert sent_body_chunks == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect_stage", ["before_first_chunk", "mid_stream"])
+async def test_remote_stream_response_closes_upstream_on_disconnect(
+    monkeypatch: pytest.MonkeyPatch, disconnect_stage: str
+) -> None:
+    """
+    远端代理流在首块发出前或流中途断开时，必须立即退出上游上下文并关闭 HTTP 客户端。
+    """
+    from starlette.requests import ClientDisconnect
+
+    upstream = Mock(
+        status_code=200,
+        headers={"Content-Type": "video/mp4", "Content-Length": "8"},
+        iter_content=Mock(return_value=iter([b"part1", b"part2"])),
+    )
+    context = Mock()
+    context.__exit__ = Mock(return_value=False)
+    client = Mock()
+    monkeypatch.setattr(
+        mediastream,
+        "_open_upstream_stream",
+        lambda *_args, **_kwargs: (upstream, context, client),
+    )
+
+    response = mediastream._remote_stream_response("https://media.example/video.mp4", None, set())
+    scope = {"type": "http", "asgi": {"spec_version": "2.4"}}
+
+    async def receive() -> dict[str, str]:
+        """
+        不主动推送断开事件的占位接收回调。
+        """
+        return {"type": "http.request"}
+
+    async def send(message: dict[str, object]) -> None:
+        """
+        在响应头或首块正文阶段模拟播放器断开连接。
+        """
+        if disconnect_stage == "before_first_chunk" and message["type"] == "http.response.start":
+            raise OSError("client disconnected before first chunk")
+        if disconnect_stage == "mid_stream" and message["type"] == "http.response.body":
+            raise OSError("client seek cancelled stream")
+
+    with pytest.raises(ClientDisconnect):
+        await response(scope, receive, send)
+
+    context.__exit__.assert_called_once_with(None, None, None)
+    client.close.assert_called_once()
+
+
+def test_file_stream_response_closes_handle_when_stat_fails() -> None:
+    """
+    本地文件打开成功但后续 stat 抛出 OSError 时，必须关闭已打开句柄再返回 404。
+    """
+    handle = Mock()
+    fake_path = Mock(name="broken.mkv")
+    fake_path.open.return_value = handle
+    fake_path.stat.side_effect = OSError("stat failed")
+
+    with pytest.raises(HTTPException) as err:
+        mediastream._file_stream_response(fake_path, None)
+
+    assert err.value.status_code == 404
+    handle.close.assert_called_once()

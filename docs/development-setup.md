@@ -215,6 +215,26 @@ HTTPX 版本。不得调用 `httpx2.alias_httpx()` 在进程内替换 `httpx`，
 测试工具和插件的导入结果。确需复用调用方自管客户端时，向 `AsyncRequestUtils` 传入
 `httpx2.AsyncClient`。
 
+### 3.3 代码下载的证书校验与私有 CA
+
+插件、技能、站点资源和主程序更新的下载，以及携带 GitHub Token 的 GitHub 请求都会校验 HTTPS 证书，
+证书不受信任的出口不会收到请求头，有其他出口时继续尝试，全部不可用才失败。局域网内的下载器和媒体服务器不受影响。
+
+`GITHUB_PROXY` 指向使用私有 CA 的镜像，或 `PROXY_HOST` 会解密 HTTPS 时，在启动进程的环境变量中声明 CA：
+
+```yaml
+environment:
+  REQUESTS_CA_BUNDLE: /config/certs/ca-bundle.pem
+  SSL_CERT_FILE: /config/certs/ca-bundle.pem
+```
+
+同步请求读取 `REQUESTS_CA_BUNDLE`，异步请求读取 `SSL_CERT_FILE`，需要同时设置。两者会替换默认信任列表，
+文件应包含公共 CA 和私有 CA。变量在进程启动时生效，只写入 MoviePilot 的 `app.env` 不保证被读取。
+经代理访问且首次握手失败时，TLS 1.2 重试还会加载系统默认信任列表，因此这两个变量不能用来收窄信任范围。
+
+GitHub 设备授权登录使用操作系统的信任库。代理会解密 HTTPS 时，macOS 和 Windows 还需把私有 CA 安装到系统
+信任库；Linux 按上面的 `SSL_CERT_FILE` 设置即可。
+
 ### 4. 准备资源与插件目录
 
 本地源码开发时，主程序需要读取资源文件和插件源码。相关文件需要放到主程序实际加载的目录下：
@@ -258,9 +278,33 @@ uvx --from pip-audit pip-audit \
 
 导出文件由 `uv.lock` 生成且保留哈希，不作为项目依赖清单提交。
 
+锁定依赖审计当前对 `CVE-2026-137940`（Pillow 13.0.0）保留临时例外，修复版本发布或升级 Pillow 后应移除：
+
+- 上游公告说明该问题只在 `ImageMath` 对模式 `I` 图像执行除以或取模 `-1` 时触发
+  `INT32_MIN` 溢出异常；项目代码与内置插件均未导入或调用 `ImageMath`，仅使用常规图片打开、
+  缩放和格式转换接口，当前依赖路径无法触发该条件。
+- 核查时 PyPI 最新版仍为受影响的 Pillow 13.0.0，上游修复已进入主分支并计划随 13.1.0 发布。
+- 例外只忽略该公告编号并同时应用于正式与 Beta 审计，修复版本发布后应移除。
+
+JSON 原生实现暂用 Trail of Bits 的 [`meteorjson[orjson]==3.13.0`](https://github.com/trailofbits/meteorjson)，
+修复上游 `orjson` 尚未修复的 `PYSEC-2026-4403` 至 `PYSEC-2026-4406`。
+兼容 extra 保留 `import orjson`，并通过根项目的
+`exclude-dependencies` 排除 LangSmith、LangGraph SDK 的上游 `orjson` 发行包依赖，
+保留现有 SDK 版本与插件兼容导入。
+free-threaded 构建使用 `METEORJSON_BUILD_FREETHREADED=1`。该分支维护窗口到
+2027-05-31，届时需重新评估上游安全版本；不得仅取消审计或移除兼容层来通过发布。
+
 Docker 镜像直接基于官方基础镜像构建，只安装应用运行所需的系统依赖；不运行镜像漏洞扫描，
 也不为扫描结果刷新系统包、删除基础镜像自带工具或维护漏洞忽略清单。正式版和 Beta 均直接构建
 并发布标准版与 free-threaded 版的双架构镜像。应用锁定依赖仍按上述流程审计。
+两种镜像的原标签使用 gzip。支持 OCI Zstandard 的客户端还可在标签后加 `-zstd`，
+例如 `latest-zstd` 和 `beta-zstd`。两种压缩格式共用同一份运行文件，切换时可能需要重新下载已有层。
+旧版 NAS 或镜像代理若不支持这种格式，请继续使用原标签。
+
+飞书通道使用宿主自带的客户端。直接导入 `lark_oapi` 的插件需在自己的 `requirements.txt`
+中声明 `lark-oapi`。AVIF 图片使用 Pillow 自带的编解码器，自行编译 Pillow 时需启用 AVIF 支持。
+系统托盘依赖 `pystray` 仅在 Windows 安装。
+
 `v3` 分支自动发布仅在 `version.py` 的 `APP_VERSION` 或 `FRONTEND_VERSION` 值发生变化时运行；
 只修改该文件的说明文字不会重建正式镜像。维护者仍可通过手动触发正式发布工作流重建当前版本。
 
@@ -328,7 +372,7 @@ CI 上传 `complexity-report` 工件，门禁失败时也保留已生成的指�
 
 门禁拒绝新增或变化的 `type: ignore`、没有错误码的忽略、`no_type_check`、文件内 mypy
 配置和未经复核的本地类型桩；同时锁定完整 mypy 配置，防止缩小检查范围或扩大导入豁免。
-供应方导入仍使用现有 `follow_imports=skip` 边界；已接入的 LangChain/LangGraph、Pydantic、
+供应方导入仍使用现有 `follow_imports=skip` 边界；已接入的 Jinja2、LangChain/LangGraph、Pydantic、
 FastAPI/Starlette、Slack 等读取真实供应方声明，不允许用本地类型桩遮蔽它们。
 缺失导入豁免只覆盖配置中逐一列出的既有无类型 SDK，新依赖不会自动得到豁免。
 psutil、regex、tqdm 的正式类型声明由锁文件中的开发依赖提供。

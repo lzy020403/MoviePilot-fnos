@@ -8,11 +8,16 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal, Optional, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, Optional, Protocol, TypeVar
+from urllib.parse import urlsplit
 
 from app.application.database import AsyncDatabaseExecutor
 from app.schemas.common import JsonData
 from app.schemas.types import MediaType, SystemConfigKey
+
+if TYPE_CHECKING:
+    from app.application.messaging.channel.platform import ChannelPlatformCatalog
+
 
 # 系统配置值在进入持久化端口前使用的规范化函数。
 SystemConfigValueNormalizer = Callable[[Any, Any], Any]
@@ -245,6 +250,10 @@ class ApiRuntimeConfig:
     :param app_domain: 域名 格式；https://movie-pilot.org
     :param nginx_port: 前端监听端口
     :param passkey_require_uv: PassKey 是否强制用户验证（生物识别等）
+    :param passkey_native_ios_origin: iOS 原生 Passkey 的受信任 WebAuthn Origin 列表
+    :param passkey_native_android_origin: Android 原生 Passkey 的签名证书 Origin 列表
+    :param passkey_native_harmony_origin: HarmonyOS 原生 Passkey 的受信任 WebAuthn Origin 列表
+    :param passkey_native_instance_urls: 管理员额外声明的原生 Passkey 实例入口
     """
 
     access_token_expire_minutes: int
@@ -273,6 +282,10 @@ class ApiRuntimeConfig:
     app_domain: str | None = None
     nginx_port: int = 3000
     passkey_require_uv: bool = True
+    passkey_native_ios_origin: str = "https://movie-pilot.org"
+    passkey_native_android_origin: str = ""
+    passkey_native_harmony_origin: str = ""
+    passkey_native_instance_urls: str = ""
 
     def rename_format(self, media_type: MediaType) -> str:
         """
@@ -374,6 +387,8 @@ class ChainRuntimeConfig:
     :param data_cleanup_transfer_history_days: 整理历史表保留天数，0为不清理
     :param data_cleanup_download_failure_days: 下载失败冷却记录保留天数，0为不清理
     :param data_cleanup_subscribe_history_days: 订阅完成历史保留天数，0为不清理
+    :param data_cleanup_subscribe_activity_empty_days: 空跑订阅轮次保留天数，0为不清理
+    :param data_cleanup_subscribe_activity_days: 其他终态订阅轮次保留天数，0为不清理
     :param data_cleanup_agent_chat_days: Agent 会话历史保留天数，0为不清理
     :param data_cleanup_agent_task_run_days: Agent 定时任务运行历史保留天数，0为不清理
     :param data_cleanup_outbox_completed_days: Outbox 已完成记录保留天数，0为不清理
@@ -384,6 +399,8 @@ class ChainRuntimeConfig:
     :param scrap_4k_background: 是否获取 Fanart 提供的 4K 背景图
     :param lyrics_batch_timeout: 单次音乐刮削批次用于在线歌词查询的总预算（秒）
     :param music_metadata_to_simplified: 是否将识别到的音乐标题、艺术家、专辑等标准元数据转换为简体中文
+    :param music_artist_canonical_name: 是否在音乐整理前按 MusicBrainz 规范艺名统一艺术家和专辑艺人
+    :param music_artist_name_fallback: 非汉字、非拉丁 MusicBrainz 规范名的别名显示策略
     :param music_lyrics_to_simplified: 是否将写入 LRC/TXT 的歌词正文转为简体中文；保留时间轴、LRC 标签和来源 Lyricsfile
     :param music_cue_enable: 是否读取关联 CUE；已分轨音频可关闭以忽略错误索引，整轨专辑应保持开启
     :param music_track_match: 自动整理音乐专辑时的曲目对齐方式，支持 strict、fallback_ignore_duration 和 ignore_duration
@@ -409,7 +426,6 @@ class ChainRuntimeConfig:
     :param transfer_task_timeout: 外部接管的运行中整理任务无状态心跳超时（分钟），0 表示禁用
     :param scrape_follow_tmdb: 是否使用 TMDB 的季集编排刮削电视剧元数据
     :param metadata_cache_ttl: 识别元数据缓存的有效期，单位为秒
-    :param auto_download_user: 允许交互搜索后自动下载的用户标识，多个用逗号分隔，None 表示未配置
     :param resource_url: 资源搜索页面地址，未配置时为 None
     :param history_url: 整理历史页面地址，未配置时为 None
     :param downloading_url: 正在下载页面地址，未配置时为 None
@@ -469,6 +485,8 @@ class ChainRuntimeConfig:
     data_cleanup_transfer_history_days: Any = 0
     data_cleanup_download_failure_days: Any = 0
     data_cleanup_subscribe_history_days: Any = 0
+    data_cleanup_subscribe_activity_empty_days: Any = 0
+    data_cleanup_subscribe_activity_days: Any = 0
     data_cleanup_agent_chat_days: Any = 0
     data_cleanup_agent_task_run_days: Any = 0
     data_cleanup_outbox_completed_days: Any = 0
@@ -479,6 +497,8 @@ class ChainRuntimeConfig:
     scrap_4k_background: bool = True
     lyrics_batch_timeout: int = 120
     music_metadata_to_simplified: bool = True
+    music_artist_canonical_name: bool = False
+    music_artist_name_fallback: Literal["none", "zh_then_latin", "latin_then_zh"] = "zh_then_latin"
     music_lyrics_to_simplified: bool = False
     music_cue_enable: bool = True
     music_track_match: Literal["strict", "fallback_ignore_duration", "ignore_duration"] = "strict"
@@ -504,7 +524,6 @@ class ChainRuntimeConfig:
     transfer_task_timeout: int = 120
     scrape_follow_tmdb: bool = True
     metadata_cache_ttl: int = 3600
-    auto_download_user: Optional[str] = None
     resource_url: Optional[str] = None
     history_url: Optional[str] = None
     downloading_url: Optional[str] = None
@@ -531,7 +550,7 @@ class ChainRuntimeConfig:
     television_rename_format: str = ""
     music_rename_format: str = ""
     tmdb_image_domain: str = "image.tmdb.org"
-    wallpaper: str = ""
+    wallpaper: str = "tmdb"
     wallpaper_image_url: Optional[str] = None
     customize_wallpaper_api_url: Optional[str] = None
     security_image_suffixes: tuple[str, ...] = ()
@@ -562,6 +581,23 @@ class ChainRuntimeConfig:
         normalized_path = file_path.removeprefix("/")
         return f"https://{self.tmdb_image_domain}/t/p/{file_size}/{normalized_path}"
 
+    def normalize_tmdb_image_url(self, image_url: str) -> str:
+        """
+        将外部完整 TMDB 图片地址应用到当前实例配置的图片域名。
+
+        :param image_url: 外部响应中的图片地址；仅改写 HTTP(S) 的 TMDB 官方主机
+        :return: 使用配置域名且保留协议、尺寸、路径、查询和片段的地址；其他来源或无效地址原样返回
+        """
+        try:
+            parsed = urlsplit(image_url)
+        except ValueError:
+            return image_url
+        if parsed.scheme not in {"http", "https"} or parsed.hostname not in {
+            "image.tmdb.org", "images.tmdb.org",
+        }:
+            return image_url
+        return parsed._replace(netloc=self.tmdb_image_domain).geturl()
+
 
 @dataclass(frozen=True, slots=True)
 class RuntimeConfiguration:
@@ -571,11 +607,13 @@ class RuntimeConfiguration:
     :param api: 按需构建 API 请求配置快照的工厂
     :param scheduler: 按需构建调度配置快照的工厂
     :param chain: 按需构建业务链配置快照的工厂
+    :param channels: 从模块能力清单获得平台扩展的只读目录
     """
 
     api: Callable[[], ApiRuntimeConfig]
     scheduler: Callable[[], SchedulerRuntimeConfig]
     chain: Callable[[], ChainRuntimeConfig]
+    channels: Callable[[], "ChannelPlatformCatalog"] | None = None
 
 
 class RuntimeSettingsService:
@@ -707,6 +745,10 @@ class SystemConfigService:
         """
         在写入和配置事件发布前返回同一份规范化配置值。
         """
+        if key in (SystemConfigKey.NotificationTemplates, SystemConfigKey.NotificationTemplates.value):
+            from app.application.messaging.template.render import validate_templates
+
+            value = validate_templates(value)
         if self._value_normalizer is None:
             return value
         return self._value_normalizer(key, value)
@@ -756,12 +798,28 @@ class SystemConfigService:
         :param mutation: 根据最新值返回业务结果和新值的纯变更回调
         :return: 事务提交后返回变更回调的业务结果
         """
-        def apply(_session: Any, current: Any) -> tuple[T, Any]:
+        result, _ = self.update_atomically_with_normalized_value(key, mutation)
+        return result
+
+    def update_atomically_with_normalized_value(
+        self,
+        key: Any,
+        mutation: Callable[[Any], tuple[T, Any]],
+    ) -> tuple[T, Any]:
+        """
+        在同一短事务中返回业务结果及确切提交的新配置值。
+
+        :param key: 系统配置键
+        :param mutation: 根据事务内旧值返回业务结果和待规范化的新值
+        :return: 业务结果及交给持久化端口的规范化值
+        """
+        def apply(_session: Any, current: Any) -> tuple[tuple[T, Any], Any]:
             """
-            把不暴露数据库会话的应用层 mutation 适配到底层原子仓储。
+            在写锁内规范化候选值，使提交与变更结果使用同一份配置。
             """
             result, value = mutation(current)
-            return result, self.normalize_value(key, value)
+            normalized = self.normalize_value(key, value)
+            return (result, normalized), normalized
 
         return self._writer.update_atomically(key, apply)
 
@@ -777,9 +835,32 @@ class SystemConfigService:
         :param mutation: 根据最新值返回业务结果和新值的纯变更回调
         :return: 事务提交后返回变更回调的业务结果
         """
+        result, _ = await self.async_update_atomically_with_normalized_value(key, mutation)
+        return result
+
+    async def async_update_atomically_with_normalized_value(
+        self,
+        key: Any,
+        mutation: Callable[[Any], tuple[T, Any]],
+    ) -> tuple[T, Any]:
+        """
+        在线程化短事务内更新配置并返回规范化的提交值。
+
+        :param key: 系统配置键
+        :param mutation: 根据事务内旧值返回业务结果和待规范化的新值
+        :return: 业务结果及交给持久化端口的规范化值
+        """
         if self._async_executor is None:
             raise RuntimeError("系统配置异步数据库执行端口尚未配置")
-        return cast(T, await self._async_executor.run(partial(self.update_atomically, key, mutation)))
+        return await self._async_executor.run(partial(self.update_atomically_with_normalized_value, key, mutation))
+
+    async def async_publish_committed_change(self, key: SystemConfigKey) -> None:
+        """
+        发布单个已提交配置键的失效信号，监听器按通知重读最新快照。
+
+        :param key: 已在调用方事务中写入的配置键，不随事件附带私有配置值
+        """
+        await self._publish_async_change(key, None, True)
 
     async def async_delete(self, key: Any) -> Any:
         """
@@ -959,3 +1040,12 @@ def get_chain_runtime_config_snapshot() -> ChainRuntimeConfig:
     if _runtime_configuration is None:
         raise RuntimeError("运行时配置尚未装配")
     return _runtime_configuration.chain()
+
+
+def get_channel_platform_catalog() -> "ChannelPlatformCatalog":
+    """
+    返回组合根提供的平台协议目录，未装配时稳定拒绝。
+    """
+    if _runtime_configuration is None or _runtime_configuration.channels is None:
+        raise RuntimeError("渠道平台目录尚未装配")
+    return _runtime_configuration.channels()

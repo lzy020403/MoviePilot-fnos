@@ -141,8 +141,8 @@ class TransferHistory(OptionalMediaIdentityMixin, BaseModel):
     transfer_settlement_revision: Optional[int] = Field(
         default=None, exclude=True, description="宿主 AI 接管使用的结算版本，不属于公开历史响应",
     )
-    src_storage: Optional[str] = Field(default=None, description="源存储类型")
-    dest_storage: Optional[str] = Field(default=None, description="目标存储类型")
+    src_storage: Optional[str] = Field(default=None, description="源存储实例 ID 或兼容旧类型别名")
+    dest_storage: Optional[str] = Field(default=None, description="目标存储实例 ID 或兼容旧类型别名")
     src_fileitem: Optional[JsonData] = Field(default=None, description="源文件项（含文件大小等运行时字段，与 to_dict 直出保持一致）")
     dest_fileitem: Optional[JsonData] = Field(default=None, description="目标文件项")
     src: Optional[str] = Field(default=None, description="源目录")
@@ -170,6 +170,10 @@ class TransferHistory(OptionalMediaIdentityMixin, BaseModel):
     image: Optional[str] = Field(default=None, description="海报")
     download_hash: Optional[str] = Field(default=None, description="下载器Hash")
     episode_group: Optional[str] = Field(default=None, description="自定义剧集组")
+    episode_format: Optional[str] = Field(default=None, description="手动整理集数定位模板")
+    episode_detail: Optional[str] = Field(default=None, description="手动整理指定集数")
+    episode_offset: Optional[str] = Field(default=None, description="手动整理集数偏移表达式")
+    episode_part: Optional[str] = Field(default=None, description="手动整理分段标识")
     status: bool = Field(default=True, description="状态 1-成功，0-失败")
     errmsg: Optional[str] = Field(default=None, description="失败原因")
     failure_stage: Optional[str] = Field(default=None, description="从失败原因和失败计数派生的用户可操作状态")

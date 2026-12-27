@@ -14,7 +14,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Callable, Dict, List, Optional, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, cast
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware
@@ -28,9 +28,15 @@ from langchain_core.messages import (  # noqa: F401
 from langgraph.checkpoint.memory import InMemorySaver
 
 from app.agent.callback import StreamingHandler
-from app.agent.contracts import ReplyMode, build_display_message
+from app.agent.contracts import (
+    AGENT_EXECUTION_ERROR_PREFIX,
+    HEARTBEAT_SESSION_PREFIX,
+    ReplyMode,
+    SessionUsageSnapshot,
+    build_display_message,
+)
 from app.agent.evidence.middleware import EphemeralEvidenceMiddleware
-from app.agent.evidence.scope import evidence_turn, redact_evidence_message
+from app.agent.evidence.scope import current_conversation_reference, evidence_turn, redact_evidence_message
 from app.agent.graph import AgentGraphCache, CompiledAgentBundle
 from app.agent.identity import require_execution_user
 from app.agent.learning.session import LearningSession
@@ -89,7 +95,11 @@ from app.agent.terminal.ownership import (
     close_terminal_scope,
     current_terminal_scope,
 )
-from app.agent.tools.base import run_agent_blocking
+from app.agent.tools.base import (
+    get_tool_required_channel_scopes,
+    is_plugin_agent_tool,
+    run_agent_blocking,
+)
 from app.agent.tools.catalog import ToolCatalogSnapshot
 from app.agent.tools.impl.api import MoviePilotApiTool
 from app.agent.tools.impl.mcp import create_external_mcp_tools
@@ -105,6 +115,7 @@ from app.application.plugin.runtime import get_plugin_manager
 from app.chain.agent import AgentChain
 from app.domain.authorization import (
     describe_web_permissions,
+    granted_channel_scopes,
     normalize_web_permissions,
     web_permissions_signature,
 )
@@ -119,6 +130,9 @@ from app.schemas.event import AgentLLMProviderEventData, AgentTokensUsageEventDa
 from app.schemas.message import Message
 from app.schemas.notification import ChannelCapability, ChannelCapabilityManager
 from app.schemas.types import ChainEventType, EventType, MessageType, NotificationChannel
+
+if TYPE_CHECKING:
+    from app.application.messaging.interaction import InteractionKey
 
 
 def _get_plugin_tools_revision() -> int:
@@ -180,147 +194,6 @@ def _agent_provider_metric_type(provider: object) -> str:
         if provider_type in normalized:
             return provider_type
     return "custom"
-
-
-@dataclass
-class _SessionUsageSnapshot:
-    """
-    保存当前会话的最近请求预算与累计模型用量。
-
-    :param model: 最近一次请求使用的模型标识；未记录时为 None
-    :param context_window_tokens: 模型上下文窗口的 token 容量；未知时为 None
-    :param last_input_usage_available: 最近响应是否提供可用输入用量
-    :param last_input_tokens: 最近请求的输入 token 数；不可用时为 None
-    :param last_output_tokens: 最近请求的输出 token 数；不可用时为 None
-    :param last_total_tokens: 最近请求的总 token 数；不可用时为 None
-    :param last_context_usage_ratio: 最近输入占上下文容量的比例；无法计算时为 None
-    :param last_request_sequence: 本会话最近一次模型请求的递增序号
-    :param last_request_estimate_available: 最近请求是否取得输入预算估算
-    :param last_estimated_input_tokens: 最近请求预估的总输入 token 数；未知时为 None
-    :param last_estimated_message_tokens: 最近请求中消息正文预估 token 数；未知时为 None
-    :param last_estimated_system_tokens: 最近请求中系统提示词预估 token 数；未知时为 None
-    :param last_estimated_tool_tokens: 最近请求中工具声明预估 token 数；未知时为 None
-    :param last_estimated_multimodal_tokens: 最近请求中多模态内容预估 token 数；未知时为 None
-    :param last_estimated_input_ratio: 预估输入占允许输入预算的比例；无法计算时为 None
-    :param last_estimated_remaining_input_tokens: 预估剩余可用输入 token 数；无法计算时为 None
-    :param last_estimated_over_input_limit: 预估输入是否超过可用预算；无法判断时为 None
-    :param last_message_count: 最近请求中的消息数量
-    :param last_tool_count: 最近请求携带的工具数量
-    :param last_image_count: 最近请求中的图片数量
-    :param last_unknown_multimodal_count: 最近请求中无法估算的多模态内容数量
-    :param model_max_output_tokens: 模型允许的最大输出 token 数；未知时为 None
-    :param configured_output_limit_tokens: 当前配置的输出 token 上限；未配置或未知时为 None
-    :param last_actual_input_tokens: 最近响应返回的实际输入 token 数；不可用时为 None
-    :param last_estimate_error_tokens: 最近实际输入与预估输入的 token 差值；无法比较时为 None
-    :param last_estimate_error_ratio: 最近输入估算误差的比例；无法计算时为 None
-    :param last_cache_usage_available: 最近响应是否提供可用的提示词缓存用量
-    :param last_cache_read_input_tokens: 最近请求从缓存读取的输入 token 数
-    :param last_cache_write_input_tokens: 最近请求写入缓存的输入 token 数
-    :param last_uncached_input_tokens: 最近请求未命中缓存的输入 token 数
-    :param last_cache_hit_ratio: 最近输入 token 的缓存命中比例；无法计算时为 None
-    :param total_input_tokens: 当前会话累计输入 token 数
-    :param total_output_tokens: 当前会话累计输出 token 数
-    :param total_tokens: 当前会话累计总 token 数
-    :param total_cache_read_input_tokens: 当前会话累计从缓存读取的输入 token 数
-    :param total_cache_write_input_tokens: 当前会话累计写入缓存的输入 token 数
-    :param total_uncached_input_tokens: 当前会话累计未命中缓存的输入 token 数
-    :param cache_usage_available: 当前会话是否曾取得可用缓存统计
-    :param model_call_count: 当前会话累计模型调用次数
-    :param last_updated_at: 最近更新用量快照的时间；尚未更新时为 None
-    """
-    model: Optional[str] = None
-    context_window_tokens: Optional[int] = None
-    last_input_usage_available: bool = False
-    last_input_tokens: Optional[int] = None
-    last_output_tokens: Optional[int] = None
-    last_total_tokens: Optional[int] = None
-    last_context_usage_ratio: Optional[float] = None
-    last_request_sequence: int = 0
-    last_request_estimate_available: bool = False
-    last_estimated_input_tokens: Optional[int] = None
-    last_estimated_message_tokens: Optional[int] = None
-    last_estimated_system_tokens: Optional[int] = None
-    last_estimated_tool_tokens: Optional[int] = None
-    last_estimated_multimodal_tokens: Optional[int] = None
-    last_estimated_input_ratio: Optional[float] = None
-    last_estimated_remaining_input_tokens: Optional[int] = None
-    last_estimated_over_input_limit: Optional[bool] = None
-    last_message_count: int = 0
-    last_tool_count: int = 0
-    last_image_count: int = 0
-    last_unknown_multimodal_count: int = 0
-    model_max_output_tokens: Optional[int] = None
-    configured_output_limit_tokens: Optional[int] = None
-    last_actual_input_tokens: Optional[int] = None
-    last_estimate_error_tokens: Optional[int] = None
-    last_estimate_error_ratio: Optional[float] = None
-    last_cache_usage_available: bool = False
-    last_cache_read_input_tokens: int = 0
-    last_cache_write_input_tokens: int = 0
-    last_uncached_input_tokens: int = 0
-    last_cache_hit_ratio: Optional[float] = None
-    total_input_tokens: int = 0
-    total_output_tokens: int = 0
-    total_tokens: int = 0
-    total_cache_read_input_tokens: int = 0
-    total_cache_write_input_tokens: int = 0
-    total_uncached_input_tokens: int = 0
-    cache_usage_available: bool = False
-    model_call_count: int = 0
-    last_updated_at: Optional[datetime] = None
-
-    def to_dict(self, session_id: str) -> dict[str, Any]:
-        """
-        把用量快照投影为带会话 ID 的状态响应。
-        """
-        return {
-            "session_id": session_id,
-            "model": self.model,
-            "context_window_tokens": self.context_window_tokens,
-            "last_input_usage_available": self.last_input_usage_available,
-            "last_input_tokens": self.last_input_tokens,
-            "last_output_tokens": self.last_output_tokens,
-            "last_total_tokens": self.last_total_tokens,
-            "last_context_usage_ratio": self.last_context_usage_ratio,
-            "last_request_sequence": self.last_request_sequence,
-            "last_request_estimate_available": self.last_request_estimate_available,
-            "last_estimated_input_tokens": self.last_estimated_input_tokens,
-            "last_estimated_message_tokens": self.last_estimated_message_tokens,
-            "last_estimated_system_tokens": self.last_estimated_system_tokens,
-            "last_estimated_tool_tokens": self.last_estimated_tool_tokens,
-            "last_estimated_multimodal_tokens": self.last_estimated_multimodal_tokens,
-            "last_estimated_input_ratio": self.last_estimated_input_ratio,
-            "last_estimated_remaining_input_tokens": self.last_estimated_remaining_input_tokens,
-            "last_estimated_over_input_limit": self.last_estimated_over_input_limit,
-            "last_message_count": self.last_message_count,
-            "last_tool_count": self.last_tool_count,
-            "last_image_count": self.last_image_count,
-            "last_unknown_multimodal_count": self.last_unknown_multimodal_count,
-            "model_max_output_tokens": self.model_max_output_tokens,
-            "configured_output_limit_tokens": self.configured_output_limit_tokens,
-            "last_actual_input_tokens": self.last_actual_input_tokens,
-            "last_estimate_error_tokens": self.last_estimate_error_tokens,
-            "last_estimate_error_ratio": self.last_estimate_error_ratio,
-            "last_cache_usage_available": self.last_cache_usage_available,
-            "last_cache_read_input_tokens": self.last_cache_read_input_tokens,
-            "last_cache_write_input_tokens": self.last_cache_write_input_tokens,
-            "last_uncached_input_tokens": self.last_uncached_input_tokens,
-            "last_cache_hit_ratio": self.last_cache_hit_ratio,
-            "total_input_tokens": self.total_input_tokens,
-            "total_output_tokens": self.total_output_tokens,
-            "total_tokens": self.total_tokens,
-            "total_cache_read_input_tokens": self.total_cache_read_input_tokens,
-            "total_cache_write_input_tokens": self.total_cache_write_input_tokens,
-            "total_uncached_input_tokens": self.total_uncached_input_tokens,
-            "cache_usage_available": self.cache_usage_available,
-            "total_cache_hit_ratio": (
-                self.total_cache_read_input_tokens / self.total_input_tokens
-                if self.cache_usage_available and self.total_input_tokens
-                else None
-            ),
-            "model_call_count": self.model_call_count,
-            "last_updated_at": self.last_updated_at.strftime("%Y-%m-%d %H:%M:%S") if self.last_updated_at else None,
-        }
 
 
 class _ThinkTagStripper:
@@ -470,11 +343,10 @@ def _start_thinking_if_protocol_signal(
     start_thinking()
 
 
-HEARTBEAT_SESSION_PREFIX = "__agent_heartbeat_"
 UNSUPPORTED_IMAGE_INPUT_MESSAGE = (
     "当前模型不支持图片输入，请更换支持图片输入的模型，或在系统设置中关闭图片输入支持后重试。"
 )
-AGENT_EXECUTION_ERROR_PREFIX = "智能助手执行失败"
+INVALID_IMAGE_URL_MESSAGE = "这张图片无法读取或格式不受支持，请重新上传 JPEG、PNG、GIF 或 WebP 图片。"
 AGENT_EXECUTION_ERROR_MESSAGE = "智能助手执行失败，请稍后重试"
 AGENT_DISPLAY_HISTORY_SKIP_CHANNELS = {NotificationChannel.WebAgent.value}
 AGENT_CHAT_TITLE_PROMPT = (
@@ -567,8 +439,10 @@ class MoviePilotAgent:
         self.is_channel_admin = is_channel_admin
         # 定时任务的渠道授权随任务冻结；交互入口每轮按渠道实例重新解析。
         self.authorization_id: str | None = None
+        self.scheduled_origin_chat_id: str | None = None
         self.original_message_id = original_message_id
         self.original_chat_id = original_chat_id
+        self.interaction_address: Optional["InteractionKey"] = None
         self.reply_mode = replay_mode
         self.allow_message_tools = allow_message_tools
         self.output_callback = output_callback
@@ -578,7 +452,7 @@ class MoviePilotAgent:
         self._tool_context: Dict[str, object] = {}
         self._pending_secret_confirmation: Optional[_PendingSecretConfirmation] = None
         self._streamed_output = ""
-        self._session_usage = _SessionUsageSnapshot()
+        self._session_usage = SessionUsageSnapshot()
         self._request_sequence = 0
         self._llm_runtime_config: Optional[Dict[str, Any]] = None
         self._llm_provider_selection: Dict[str, Any] = {}
@@ -1204,6 +1078,7 @@ class MoviePilotAgent:
         """
         authorization_id = self.authorization_id
         authorization_required = bool(authorization_id)
+        authorization_status: str | None = None
         if not authorization_id and self.channel and self.source and self.channel not in {NotificationChannel.Web.value, NotificationChannel.WebAgent.value}:
             from app.application.security.authorization import get_channel_authorization
 
@@ -1211,10 +1086,12 @@ class MoviePilotAgent:
             if authorization is not None:
                 authorization_required = True
                 member = await run_agent_blocking("db", authorization.find, self.channel, self.source, str(self.user_id or ""))
+                authorization_status = member.status if member is not None else "none"
                 authorization_id = member.id if member and member.status == "approved" else None
 
         web_user_active: Optional[bool] = None
         web_user_permissions: Optional[dict[str, Any]] = None
+        channel_scopes: tuple[str, ...] = ()
         if (
             self._is_direct_web_session()
             and not self.is_background
@@ -1230,7 +1107,8 @@ class MoviePilotAgent:
                 else normalize_web_permissions(None)
             )
         else:
-            is_admin = await self._is_system_admin_context()
+            # 渠道角色和能力必须来自同一次复核，避免撤权时仍以旧管理员身份构建目录。
+            is_admin = False if authorization_required else await self._is_system_admin_context()
             if self.execution_user_id is not None and self._is_direct_web_session():
                 execution_user = await require_execution_user(
                     self._data.users if self._data is not None else None,
@@ -1244,6 +1122,23 @@ class MoviePilotAgent:
                     else normalize_web_permissions(None)
                 )
 
+        if authorization_id:
+            from app.application.security.authorization import get_channel_authorization
+
+            authorization = get_channel_authorization()
+            if authorization is not None:
+                try:
+                    channel_user = await run_agent_blocking(
+                        "db", authorization.principal, authorization_id,
+                    )
+                    is_admin = bool(channel_user.is_superuser)
+                    channel_scopes = granted_channel_scopes(getattr(channel_user, "permissions", None))
+                except PermissionError:
+                    # 固定执行身份失效时必须中止任务，交互会话则保留空权限并由中间件提示。
+                    if self.authorization_id:
+                        raise
+
+        terminal_scope = current_terminal_scope()
         return {
             "user_reply_sent": False,
             "reply_mode": None,
@@ -1254,7 +1149,11 @@ class MoviePilotAgent:
             "execution_user_id": self.execution_user_id,
             "execution_user_identity": self.execution_user_identity,
             "authorization_id": authorization_id,
+            "channel_scopes": channel_scopes,
+            "scheduled_authorization_id": self.authorization_id if terminal_scope and terminal_scope.kind == "scheduled" else None,
+            "scheduled_origin_chat_id": self.scheduled_origin_chat_id,
             "channel_authorization_required": authorization_required,
+            "channel_authorization_status": authorization_status,
             "memory_owner_id": self._memory_owner_id,
             "execution_identity_error": {},
             "require_secret_confirmation": True,
@@ -1262,6 +1161,7 @@ class MoviePilotAgent:
             # 工具回调消息需要发回原会话（群聊@机器人时按钮选择等卡片不能发到私聊），
             # 后台任务无渠道上下文时置空，交由通知链广播。
             "original_chat_id": None if self.is_background else self.original_chat_id,
+            "interaction_address": None if self.is_background else self.interaction_address,
         }
 
     async def _can_restore_cross_owner_history(self) -> bool:
@@ -1325,7 +1225,9 @@ class MoviePilotAgent:
             self._pending_secret_confirmation = None
             return "敏感设置读取参数无法校验，未执行读取。"
         try:
-            validated_arguments = args_schema.model_validate(arguments).model_dump()
+            validated_arguments = tool.canonical_arguments(
+                args_schema.model_validate(arguments).model_dump()
+            )
         except Exception:
             self._pending_secret_confirmation = None
             return "敏感设置读取参数无效，未执行读取。"
@@ -1340,9 +1242,20 @@ class MoviePilotAgent:
             self._pending_secret_confirmation = None
             return permission_result
 
-        body = validated_arguments.get("body") or {}
-        query = validated_arguments.get("query") or {}
-        target = body.get("setting_key") or query.get("setting_key") or body.get("group") or query.get("group") or "all"
+        raw_path_params = validated_arguments.get("path_params")
+        raw_body = validated_arguments.get("body")
+        raw_query = validated_arguments.get("query")
+        path_params = raw_path_params if isinstance(raw_path_params, dict) else {}
+        body = raw_body if isinstance(raw_body, dict) else {}
+        query = raw_query if isinstance(raw_query, dict) else {}
+        target = (
+            path_params.get("setting_key")
+            or body.get("setting_key")
+            or query.get("setting_key")
+            or body.get("group")
+            or query.get("group")
+            or "all"
+        )
         confirmation_message = (
             f"即将读取系统设置 {target} 的未脱敏值。"
             "结果会直接发送给您，不会交给模型或写入对话历史。"
@@ -1394,6 +1307,7 @@ class MoviePilotAgent:
                     "username": self.username,
                     "text": content,
                     "private_delivery": True,
+                    "delivery_kind": "reply",
                     "parse_mode": "plain",
                     "save_history": False,
                 }),
@@ -1799,10 +1713,35 @@ class MoviePilotAgent:
         """
         if isinstance(error, TimeoutError):
             return "本次请求执行超时，请稍后重试。已开始的后台操作可能仍在收尾，请先确认状态，避免重复执行。"
+        if LLMHelper.is_unsupported_image_url_format_error(error):
+            return INVALID_IMAGE_URL_MESSAGE
         message = cls._primary_exception_message(error)
         if not message:
             return AGENT_EXECUTION_ERROR_MESSAGE
         return AGENT_EXECUTION_ERROR_MESSAGE
+
+    def _report_execution_error(self, error: Exception, messages: List[BaseMessage]) -> tuple[str, str]:
+        """
+        记录执行失败，返回用户提示和用量事件的错误说明。
+
+        图片拒绝的服务方正文可能回显图片数据，只记录匹配的错误类型。
+        渠道会话前文也可能被回显，于错误分类后仅记录异常类型。
+        """
+        friendly_message = self._friendly_execution_error_message(error)
+        if friendly_message == INVALID_IMAGE_URL_MESSAGE:
+            logger.warning("模型未接受图片的 URL 格式")
+            return friendly_message, friendly_message
+        if (self._messages_have_image_input(messages) or self._session_usage.last_image_count) and (
+            self._is_unsupported_image_input_error(error)
+        ):
+            logger.warning("当前模型不支持图片输入")
+            return UNSUPPORTED_IMAGE_INPUT_MESSAGE, UNSUPPORTED_IMAGE_INPUT_MESSAGE
+        if current_conversation_reference():
+            error_type = type(error).__name__
+            logger.error("含会话参考的 Agent 执行失败: error_type=%s", error_type)
+            return friendly_message, error_type
+        logger.error(f"Agent执行失败: {error} - {traceback.format_exc()}")
+        return friendly_message, str(error)
 
     async def _dispatch_execution_notice(self, message: str) -> None:
         """
@@ -1914,28 +1853,39 @@ class MoviePilotAgent:
         :param tool: 待检查的工具实例
         :return: 是否为插件来源工具
         """
-        source = getattr(tool, "_agent_tool_source", None)
-        if isinstance(source, str) and source.startswith("plugin:"):
-            return True
-        name = getattr(tool, "name", None)
-        return isinstance(name, str) and name.startswith("plugin:")
+        return is_plugin_agent_tool(tool)
 
     @classmethod
-    def _filter_tools_for_principal(cls, tools: List[Any], *, is_admin: bool) -> List[Any]:
+    def _filter_tools_for_principal(
+        cls,
+        tools: List[Any],
+        *,
+        is_admin: bool,
+        channel_scopes: Any = (),
+    ) -> List[Any]:
         """
-        非管理员会话不向模型暴露管理员工具与插件工具，避免模型产生管理员错觉。
+        按系统管理员身份或已批准渠道能力过滤工具目录，避免模型产生越权错觉。
 
         :param tools: 原始工具列表
         :param is_admin: 当前会话主体是否为系统管理员
+        :param channel_scopes: 当前渠道主体已获授的能力
         :return: 过滤后的工具列表
         """
         if is_admin:
             return list(tools)
+        granted_scopes = {
+            scope for scope in channel_scopes
+            if isinstance(scope, str)
+        } if isinstance(channel_scopes, (tuple, list, set, frozenset)) else set()
         return [
             tool
             for tool in tools
             if not getattr(tool, "_require_admin", getattr(tool, "require_admin", False))
-            and not cls._is_plugin_tool(tool)
+            and (
+                not cls._is_plugin_tool(tool)
+                or (required := get_tool_required_channel_scopes(tool))
+                and granted_scopes.issuperset(required)
+            )
         ]
 
     def _effective_is_admin(self) -> bool:
@@ -2039,6 +1989,11 @@ class MoviePilotAgent:
             if self._is_direct_web_session() and not self.is_background
             else None
         )
+        raw_channel_scopes = self._tool_context.get("channel_scopes", ())
+        channel_scope_sig = tuple(sorted(
+            scope for scope in raw_channel_scopes
+            if isinstance(scope, str)
+        )) if isinstance(raw_channel_scopes, (tuple, list, set, frozenset)) else ()
         return (
             scope.task_id if scope is not None and scope.kind == "scheduled" else None,
             streaming,
@@ -2048,6 +2003,7 @@ class MoviePilotAgent:
             self.username,
             self.allow_message_tools,
             self._effective_is_admin(),
+            channel_scope_sig,
             web_perm_sig,
             self.has_message_context,
             self.is_background,
@@ -2139,7 +2095,9 @@ class MoviePilotAgent:
                 "execution_user_id": self.execution_user_id,
                 "execution_user_identity": self.execution_user_identity,
                 "authorization_id": self._tool_context.get("authorization_id"),
+                "channel_scopes": self._tool_context.get("channel_scopes", ()),
                 "channel_authorization_required": self._tool_context.get("channel_authorization_required", False),
+                "channel_authorization_status": self._tool_context.get("channel_authorization_status"),
                 "memory_owner_id": self._memory_owner_id,
                 "execution_identity_error": self._tool_context.get("execution_identity_error", {}),
                 "require_secret_confirmation": True,
@@ -2184,7 +2142,9 @@ class MoviePilotAgent:
                 "execution_user_id": self.execution_user_id,
                 "execution_user_identity": self.execution_user_identity,
                 "authorization_id": self._tool_context.get("authorization_id"),
+                "channel_scopes": self._tool_context.get("channel_scopes", ()),
                 "channel_authorization_required": self._tool_context.get("channel_authorization_required", False),
+                "channel_authorization_status": self._tool_context.get("channel_authorization_status"),
                 "memory_owner_id": self._memory_owner_id,
                 "execution_identity_error": self._tool_context.get("execution_identity_error", {}),
             },
@@ -2277,11 +2237,20 @@ class MoviePilotAgent:
                     plugin_revision=base_tool_catalog.plugin_revision,
                     factory_revision=base_tool_catalog.factory_revision,
                 ).require_unique()
-                local_tools = self._filter_tools_for_principal(raw_local_tools, is_admin=is_admin)
-                mcp_tools = self._filter_tools_for_principal(raw_mcp_tools, is_admin=is_admin)
+                channel_scopes = self._tool_context.get("channel_scopes", ())
+                local_tools = self._filter_tools_for_principal(
+                    raw_local_tools, is_admin=is_admin, channel_scopes=channel_scopes,
+                )
+                mcp_tools = self._filter_tools_for_principal(
+                    raw_mcp_tools, is_admin=is_admin, channel_scopes=channel_scopes,
+                )
                 tools = [*local_tools, *mcp_tools]
-                local_subagent_tools = self._filter_tools_for_principal(raw_local_subagent_tools, is_admin=is_admin)
-                subagent_mcp_tools = self._filter_tools_for_principal(raw_subagent_mcp_tools, is_admin=is_admin)
+                local_subagent_tools = self._filter_tools_for_principal(
+                    raw_local_subagent_tools, is_admin=is_admin, channel_scopes=channel_scopes,
+                )
+                subagent_mcp_tools = self._filter_tools_for_principal(
+                    raw_subagent_mcp_tools, is_admin=is_admin, channel_scopes=channel_scopes,
+                )
                 subagent_catalog = ToolCatalogSnapshot.from_tools(
                     [*local_subagent_tools, *subagent_mcp_tools],
                     plugin_revision=base_subagent_catalog.plugin_revision,
@@ -2434,7 +2403,7 @@ class MoviePilotAgent:
                         summarizer=summarization_middleware,
                     )
                 )
-                middlewares.append(VisionMiddleware())
+                middlewares.append(VisionMiddleware(resolve_user_images=self._get_user_image_resolver()))
                 if learning_middleware:
                     middlewares.append(LearningCaptureMiddleware(learning_middleware.session))
 
@@ -2661,6 +2630,7 @@ class MoviePilotAgent:
                     "name": file.get("name") or f"attachment-{index}",
                     "mime_type": mime_type,
                     "size": file.get("size"),
+                    "sha256": file.get("sha256"),
                     "local_path": file.get("local_path"),
                 }
             )
@@ -2960,6 +2930,7 @@ class MoviePilotAgent:
                     username=self.username,
                     original_message_id=self.original_message_id,
                     original_chat_id=self.original_chat_id,
+                    thread_id=self._interaction_thread_id(),
                 )
 
                 # 流式运行智能体，token 直接推送到 stream_handler
@@ -3039,13 +3010,7 @@ class MoviePilotAgent:
             raise
         except Exception as e:
             await self._recover_interrupted_agent(agent, agent_config)
-            execution_error = str(e)
-            if (self._messages_have_image_input(messages) or self._session_usage.last_image_count) and self._is_unsupported_image_input_error(e):
-                logger.warning(f"当前模型不支持图片输入，已向用户发送友好提示: {e}")
-                await self._dispatch_execution_notice(UNSUPPORTED_IMAGE_INPUT_MESSAGE)
-                return UNSUPPORTED_IMAGE_INPUT_MESSAGE, {}
-            logger.error(f"Agent执行失败: {e} - {traceback.format_exc()}")
-            friendly_message = self._friendly_execution_error_message(e)
+            friendly_message, execution_error = self._report_execution_error(e, messages)
             await self._dispatch_execution_notice(friendly_message)
             return friendly_message, {}
         finally:
@@ -3068,6 +3033,20 @@ class MoviePilotAgent:
             if not streaming_stopped:
                 await self.stream_handler.stop_streaming()
 
+    def _get_user_image_resolver(self) -> Optional[Callable[[list[str]], Awaitable[dict[str, str]]]]:
+        """
+        返回本渠道的私有图片解析器。WebAgent 提供其上传附件解析实现。
+        """
+        return None
+
+    def _interaction_thread_id(self) -> Optional[str]:
+        """
+        返回当前外部回复的话题，后台广播不携带会话线程。
+        """
+        if self.is_background or not self.interaction_address:
+            return None
+        return self.interaction_address.thread or None
+
     async def send_agent_message(self, message: str, title: str = "") -> None:
         """
         发送 Agent 消息；后台任务不绑定原渠道，交由通知链广播。
@@ -3075,8 +3054,7 @@ class MoviePilotAgent:
         broadcast = self.is_background
         rich_message = message if not broadcast and self.channel == NotificationChannel.Telegram.value else None
         await self._save_assistant_display_message_once(message)
-        await AgentChain().async_post_message(
-            Message.model_validate({
+        outgoing = Message.model_validate({
                 "channel": None if broadcast else self.channel,
                 "source": None if broadcast else self.source,
                 "mtype": MessageType.Agent,
@@ -3084,12 +3062,39 @@ class MoviePilotAgent:
                 "username": self.username or (get_runtime_setting("SUPERUSER") if broadcast else None),
                 "original_message_id": None if broadcast else self.original_message_id,
                 "original_chat_id": None if broadcast else self.original_chat_id,
+                "thread_id": self._interaction_thread_id(),
+                "delivery_kind": "event_notification" if broadcast else "reply",
                 "title": title,
                 "text": message,
                 "rich_message": rich_message,
                 "save_history": False,
-            })
-        )
+        })
+        scope = current_terminal_scope()
+        if self.authorization_id and scope is not None and scope.kind == "scheduled":
+            try:
+                outgoing = await self._prepare_scheduled_reply(outgoing)
+            except PermissionError as error:
+                self._tool_context.setdefault("execution_identity_error", {"message": str(error)})
+                identity_error = self._tool_context.get("execution_identity_error")
+                if isinstance(identity_error, dict):
+                    identity_error["message"] = str(error)
+                return
+        await AgentChain().async_post_message(outgoing)
+
+    async def _prepare_scheduled_reply(self, outgoing: Message) -> Message:
+        """
+        用当前审批和原任务会话约束最后一条自动回复的投递。
+        """
+        from app.application.security.authorization import get_channel_authorization
+
+        service = get_channel_authorization()
+        if service is None or not self.authorization_id:
+            raise PermissionError("渠道授权服务不可用")
+        return cast(Message, await run_agent_blocking(
+            "db", service.prepare_task_result, outgoing, self.authorization_id,
+            self.execution_user_id, self.execution_user_identity,
+            origin_chat_id=self.scheduled_origin_chat_id,
+        ))
 
     async def cleanup(self) -> bool:
         """

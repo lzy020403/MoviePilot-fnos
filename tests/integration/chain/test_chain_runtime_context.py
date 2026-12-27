@@ -16,6 +16,8 @@ from app.application.configuration import ChainRuntimeConfig
 from app.application.transfer.execution import TransferPlanningRejectedError
 from app.chain.base import ChainBase
 from app.runtime.extensions.module.dispatcher import ModuleInvocationDispatcher
+from app.schemas.exception import NotificationDeliveryError
+from app.schemas.message import Message
 from app.schemas.types import EventType
 from app.startup.composition.runtime import RuntimeDependencies
 
@@ -143,6 +145,28 @@ def test_module_error_notification_preserves_reason(source, asynchronous, error,
     assert payload["error"] == str(error)
     assert "Traceback (most recent call last)" in payload["traceback"]
     assert type(error).__name__ in payload["traceback"]
+
+
+def test_task_result_delivery_failure_keeps_platform_code_and_deduplicates_notice() -> None:
+    """
+    定时任务的私聊投递失败只记录带分类码的提示，不广播为模块执行错误。
+    """
+    chain = _failing_chain(
+        NotificationDeliveryError("私聊投递未确认（permanent_failure/ilink_message_rejected）"), "system"
+    )
+    message = Message(
+        delivery_kind="task_result", private_delivery=True, channel="微信ClawBot",
+        source="claw", userid="user", title="自检结果", text="正文",
+    )
+
+    assert chain.run_module("fail", message=message) is None
+
+    chain.messagehelper.put.assert_called_once()
+    call = chain.messagehelper.put.call_args
+    assert "ilink_message_rejected" in call.kwargs["message"]
+    assert call.kwargs["level"] == "warning"
+    assert call.kwargs["dedup_ttl"] == 24 * 60 * 60
+    chain.eventmanager.send_event.assert_not_called()
 
 
 @pytest.mark.parametrize("source", ["system", "plugin"])
@@ -336,6 +360,31 @@ def test_chain_composition_keeps_legacy_transfer_import_lazy(monkeypatch) -> Non
     assert result == "transferred"
     transfer_chain.assert_called_once_with()
     execute.assert_called_once_with(source="downloads", target="library")
+
+
+def test_chain_composition_loads_artist_repository_on_first_use(monkeypatch) -> None:
+    """
+    音乐仓储在首次调用时才创建，之后复用同一实例并原样转发查询和写入。
+    """
+    from app.startup.composition import chain as chain_composition
+
+    records = [object()]
+    repository = Mock()
+    repository.find_by_artist_id.return_value = records
+    factory = Mock(return_value=repository)
+    adapter = ModuleType("app.db.adapters.musicartistalias")
+    adapter.TransactionalMusicArtistAliasRepository = factory
+    monkeypatch.setitem(sys.modules, "app.db.adapters.musicartistalias", adapter)
+
+    lazy_repository = chain_composition._LazyMusicArtistAliasRepository()
+
+    factory.assert_not_called()
+    assert lazy_repository.find_by_artist_id("artist-1") is records
+    lazy_repository.save_artist("artist-1", "IU", ["아이유"], aliases=())
+
+    factory.assert_called_once_with()
+    repository.find_by_artist_id.assert_called_once_with("artist-1")
+    repository.save_artist.assert_called_once_with("artist-1", "IU", ["아이유"], aliases=())
 
 
 def test_chain_composition_registers_lazy_wallpaper_providers(monkeypatch) -> None:

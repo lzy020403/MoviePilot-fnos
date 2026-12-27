@@ -3,9 +3,9 @@
 """
 
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Annotated, Any, List, Literal, Optional
 
-from fastapi import Depends, HTTPException, Query, Request, status
+from fastapi import Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 
 from app.adapters.mediastream import (
@@ -18,6 +18,7 @@ from app.adapters.mediastream import (
     _find_subtitle_path,
     _is_audio_path,
     _is_file_stream_ticket,
+    _merge_stream_user_agent,
     _remote_stream_response,
     _resolve_file_stream_ticket,
     _resolve_storage_file_stream_ticket,
@@ -33,8 +34,12 @@ from app.adapters.mediastream import (
     _create_storage_file_stream_ticket as _create_media_storage_file_stream_ticket,
 )
 from app.adapters.web.security.access import verify_resource_token, verify_token
-from app.api.dependencies.auth import get_current_active_manage_user
-from app.api.dependencies.history import get_mediaserver_query_service
+from app.api.dependencies.auth import require_web_operation
+from app.api.dependencies.history import (
+    get_mediaserver_favorite_service,
+    get_mediaserver_query_service,
+    get_optional_mediaserver_favorite_service,
+)
 from app.api.endpoints.storage import _ensure_manage_storage_item
 from app.api.principal import ApiPrincipal
 from app.api.response import (
@@ -47,8 +52,14 @@ from app.application.configuration import get_configured_system_config
 from app.application.danmaku import is_danmaku_enabled
 from app.application.mediaserver import (
     MEDIA_SERVER_EXISTENCE_QUERY,
+    MediaServerBrowseIndexUnavailable,
     MediaServerQueryService,
     get_mediaserver_configs,
+)
+from app.application.mediaserverfavorite import (
+    MediaServerFavoriteError,
+    MediaServerFavoriteRecord,
+    MediaServerFavoriteService,
 )
 from app.application.playback import (
     BINDABLE_MEDIA_SERVER_TYPES,
@@ -61,7 +72,7 @@ from app.application.playback import (
     resolve_server_sync_mode,
     save_user_mediaserver_credential,
 )
-from app.application.storage import StorageHelper
+from app.application.storage import StorageHelper, StorageModuleCallPolicy, StorageSnapshot, storage_module_invocation
 from app.chain.download import DownloadChain
 from app.chain.mediaserver import MediaServerChain
 from app.chain.storage import StorageChain
@@ -69,16 +80,20 @@ from app.chain.tmdb import TmdbChain
 from app.domain.context import MediaInfo
 from app.domain.context import MusicInfo as _DomainMusicInfo
 from app.domain.metainfo import MetaInfo
+from app.runtime.features import media_enabled, music_enabled
 from app.schemas.common import ServiceClientInfo as _SchemaServiceClientInfo
 from app.schemas.context import MediaInfo as _SchemaMediaInfo
 from app.schemas.file import FileItem as _SchemaFileItem
 from app.schemas.media import build_media_key, resolve_media_identity
 from app.schemas.mediaserver import MediaServerAccountBinding as _SchemaMediaServerAccountBinding
 from app.schemas.mediaserver import MediaServerAccountBindRequest as _SchemaMediaServerAccountBindRequest
+from app.schemas.mediaserver import MediaServerBrowseIndex as _SchemaMediaServerBrowseIndex
+from app.schemas.mediaserver import MediaServerBrowseIndexQuery as _SchemaMediaServerBrowseIndexQuery
 from app.schemas.mediaserver import MediaServerBrowseItem as _SchemaMediaServerBrowseItem
 from app.schemas.mediaserver import MediaServerBrowsePage as _SchemaMediaServerBrowsePage
 from app.schemas.mediaserver import MediaServerExistingEpisodes as _SchemaMediaServerExistingEpisodes
 from app.schemas.mediaserver import MediaServerExistsData as _SchemaMediaServerExistsData
+from app.schemas.mediaserver import MediaServerFavoriteRequest as _SchemaMediaServerFavoriteRequest
 from app.schemas.mediaserver import MediaServerField, MediaServerQueryOptions, NotExistMediaInfo
 from app.schemas.mediaserver import MediaServerFileStreamTicket as _SchemaMediaServerFileStreamTicket
 from app.schemas.mediaserver import MediaServerFileStreamTicketRequest as _SchemaMediaServerFileStreamTicketRequest
@@ -159,8 +174,18 @@ def _resolve_stream_item(
     if not _is_file_stream_ticket(itemid):
         server_name, item, path = _find_stream_item(itemid, **({"server": server} if server else {}))
         return server_name, item, path
+    snapshot = StorageSnapshot.capture()
+
+    def validate_storage(instance_id: str, kind: str) -> bool:
+        """
+        将加密类型证明与入口身份表及仍存在的账号同时核验。
+        """
+        return (instance_id in snapshot.references and snapshot.get_id(instance_id) == instance_id
+                and snapshot.get_type(instance_id) == kind
+                and StorageModuleCallPolicy(instance_id, snapshot=snapshot).is_valid)
+
     try:
-        storage_ticket = _resolve_storage_file_stream_ticket(itemid, user_id)
+        storage_ticket = _resolve_storage_file_stream_ticket(itemid, user_id, validate_storage=validate_storage)
     except HTTPException:
         storage_ticket = None
     if storage_ticket is not None:
@@ -174,7 +199,8 @@ def _resolve_stream_item(
                 title=Path(filename).stem or filename,
                 item_type=item_type,
                 path=storage_item.path,
-                note={"storage_file_item": storage_item.model_dump(exclude_none=True)},
+                note={"storage_file_item": snapshot.bind_fileitem(storage_item).model_dump(exclude_none=True),
+                      "storage_identity": snapshot.to_payload()},
             ),
             None,
         )
@@ -471,7 +497,7 @@ def _is_audio_item(item: _SchemaMediaServerItem, path: Optional[Path]) -> bool:
 )
 def create_file_stream_ticket(
     request: _SchemaMediaServerFileStreamTicketRequest,
-    current_user: ApiPrincipal = Depends(get_current_active_manage_user),
+    current_user: ApiPrincipal = Depends(require_web_operation("storage.list")),
 ) -> _SchemaResponse[_SchemaMediaServerFileStreamTicket]:
     """
     验证管理用户可访问的媒体文件（本地或支持 Range 流式的远端存储，如 SMB / OpenList / 阿里云盘 / 115）并签发短期票据。
@@ -481,13 +507,28 @@ def create_file_stream_ticket(
     :return: 与当前用户及文件身份绑定的短期播放标识
     :raises HTTPException: 用户无权访问文件、存储不支持在线流、文件不可读或格式不受支持时
     """
-    fileitem = request.file
+    return _create_file_stream_ticket_response(request.file, current_user, request.media_type)
+
+
+@storage_module_invocation()
+def _create_file_stream_ticket_response(
+    fileitem: _SchemaFileItem, current_user: ApiPrincipal, media_type: Literal["video", "audio"],
+) -> _SchemaResponse[_SchemaMediaServerFileStreamTicket]:
+    """
+    在授权、能力查询和票据签发之间固定同一账号及提供方类型。
+
+    :param fileitem: 用户提交的媒体文件项
+    :param current_user: 当前管理用户
+    :param media_type: 音频或视频类型
+    :return: 绑定用户与账号身份的加密票据
+    :raises HTTPException: 文件、权限或流能力不满足时返回对应失败
+    """
+    snapshot = StorageSnapshot.capture()
     if fileitem.type != "file":
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="仅支持媒体文件")
     authorized_item = _ensure_manage_storage_item(fileitem, current_user)
     raw_path = authorized_item.path or ""
     path = Path(raw_path)
-    media_type = request.media_type
     supported_extensions = _AUDIO_EXTENSIONS if media_type == "audio" else _VIDEO_EXTENSIONS
     suffix = Path(authorized_item.name or raw_path).suffix.casefold()
     if authorized_item.storage == "local":
@@ -506,13 +547,52 @@ def create_file_stream_ticket(
         raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail="该文件格式不支持在线流式播放")
     if not authorized_item.storage or not StorageChain().supports_file_stream(authorized_item.storage):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="该存储暂不支持在线流式播放")
-    item_id = _create_media_storage_file_stream_ticket(authorized_item, current_user.id, media_type)
+    item_id = _create_media_storage_file_stream_ticket(
+        authorized_item, current_user.id, media_type,
+        storage_type=(snapshot.get_type(authorized_item.storage) if authorized_item.storage in snapshot.references else None),
+    )
     return _SchemaResponse(
         success=True,
         data=_SchemaMediaServerFileStreamTicket(
             item_id=item_id, title=authorized_item.name or path.stem, media_type=media_type
         ),
     )
+
+
+def _storage_stream_response(
+    fileitem: _SchemaFileItem, range_header: Optional[str], *, head_only: bool,
+    storage_snapshot: Optional[StorageSnapshot] = None,
+    client_user_agent: Optional[str] = None,
+) -> StreamingResponse:
+    """
+    在同一账号作用域内优先获取远端地址，再回退可随机读取的文件句柄。
+
+    :param fileitem: 票据中的精确账号或旧类型文件视图
+    :param range_header: 客户端的字节范围请求
+    :param head_only: 是否仅返回响应头
+    :param storage_snapshot: 票据解析时已经核验的纯身份表；不可在回退时重新取样
+    :param client_user_agent: 播放器请求头，存储未指定签链 UA 时透传给上游
+    :return: 保持 Range 语义的远端或可寻址文件响应
+    :raises HTTPException: 两种能力均无法提供流时返回不支持状态
+    """
+    snapshot = storage_snapshot or StorageSnapshot.capture()
+    fileitem = snapshot.bind_fileitem(fileitem)
+    with StorageModuleCallPolicy(fileitem.storage or "local", methods=(), snapshot=snapshot).reference_scope():
+        chain = StorageChain()
+        stream_url_result = chain.get_file_stream_url(fileitem)
+        if stream_url_result:
+            stream_url, storage_headers = stream_url_result
+            hosts = _configured_stream_hosts(None, include_media_servers=True)
+            merged_storage_headers = _merge_stream_user_agent(storage_headers or None, client_user_agent)
+            return _remote_stream_response(
+                stream_url, range_header, hosts, extra_headers=merged_storage_headers, head_only=head_only,
+            )
+        seekable_result = chain.open_file_stream(fileitem)
+        if seekable_result:
+            stream_handle, stream_size = seekable_result
+            filename = fileitem.name or Path(fileitem.path or "media").name
+            return _seekable_stream_response(stream_handle, stream_size, filename, range_header, head_only=head_only)
+    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="该存储暂不支持在线流式播放")
 
 
 @router.get(
@@ -542,7 +622,7 @@ def search_library(
     allowed_types = {MediaType.MOVIE.value, MediaType.TV.value, MediaType.MUSIC.value}
     default_types = [MediaType.MOVIE.value, MediaType.TV.value, MediaType.MUSIC.value]
     selected_types = list(
-        dict.fromkeys(value for value in (type_filter or default_types) if value in allowed_types)
+        dict.fromkeys(value for value in (type_filter or default_types) if value in allowed_types and media_enabled(value))
     )
     if not selected_types:
         return _SchemaResponse(success=True, data=[])
@@ -752,6 +832,16 @@ def stream_info(
         # 条目级章节只属于默认版本，避免切换剪辑版本后使用错误的时间点。
         if not chapters and (not detail.media_sources or resolved_source_id == detail.media_sources[0].id):
             chapters = detail.chapters
+    for chapter in chapters:
+        if chapter.image_index is None or not server_name:
+            continue
+        chapter.image_url = str(
+            request.url_for("mediaserver_chapter_image").include_query_params(
+                itemid=item.item_id or itemid,
+                index=chapter.image_index,
+                server=server_name,
+            )
+        )
     play_session_id, server_type, sync_mode = _prepare_manifest_playback_session(
         server_name=server_name,
         item_id=item.item_id or itemid,
@@ -841,6 +931,8 @@ def music_stream_info(
     :param userinfo: 已验证的访问令牌
     :return: 实际媒体服务器单曲的音频流和可选同名歌词清单
     """
+    if not music_enabled():
+        raise HTTPException(status_code=403, detail="音乐功能已关闭")
     server, item, path = _find_music_stream_item(music)
     itemid = str(item.item_id or item.id or "")
     detail: Optional[_SchemaMediaServerItemDetail] = None
@@ -956,48 +1048,82 @@ def stream_item_content(
         user_token=user_cred.token if user_cred else None,
     )
     range_header = request.headers.get("range")
+    client_user_agent = request.headers.get("user-agent")
     head_only = request.method.upper() == "HEAD"
     upstream_headers = session_state.upstream_headers if session_state and session_state.upstream_headers else None
     if source_type == "server":
+        server_headers = _merge_stream_user_agent(upstream_headers, client_user_agent)
         try:
-            if upstream_headers:
-                return _remote_stream_response(
-                    str(source), range_header, configured_hosts, extra_headers=upstream_headers, head_only=head_only
-                )
-            return _remote_stream_response(str(source), range_header, configured_hosts, head_only=head_only)
+            return _remote_stream_response(
+                str(source), range_header, configured_hosts, extra_headers=server_headers, head_only=head_only
+            )
         except HTTPException as error:
             if not path or error.status_code not in {status.HTTP_404_NOT_FOUND, status.HTTP_501_NOT_IMPLEMENTED}:
                 raise
             configured_hosts = _configured_stream_hosts(path)
             source_type, source = _stream_source(path, configured_hosts)
     if source_type == "storage":
-        raw_storage_item = item.note.get("storage_file_item") if isinstance(item.note, dict) else None
+        storage_note = item.note if isinstance(item.note, dict) else {}
+        raw_storage_item = storage_note.get("storage_file_item")
         if not isinstance(raw_storage_item, dict):
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到远端媒体文件")
         storage_file = _SchemaFileItem.model_validate(raw_storage_item)
-        chain = StorageChain()
-        stream_url_result = chain.get_file_stream_url(storage_file)
-        if stream_url_result:
-            stream_url, storage_headers = stream_url_result
-            hosts = _configured_stream_hosts(None, include_media_servers=True)
-            return _remote_stream_response(
-                stream_url,
-                range_header,
-                hosts,
-                extra_headers=storage_headers or None,
-                head_only=head_only,
-            )
-        seekable_result = chain.open_file_stream(storage_file)
-        if seekable_result:
-            stream_handle, stream_size = seekable_result
-            filename = storage_file.name or Path(storage_file.path or "media").name
-            return _seekable_stream_response(
-                stream_handle, stream_size, filename, range_header, head_only=head_only
-            )
-        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="该存储暂不支持在线流式播放")
+        return _storage_stream_response(
+            storage_file, range_header, head_only=head_only, client_user_agent=client_user_agent,
+            storage_snapshot=(StorageSnapshot.from_payload(storage_note["storage_identity"])
+                              if "storage_identity" in storage_note else None),
+        )
     if source_type == "file":
         return _file_stream_response(Path(source), range_header, head_only=head_only)
-    return _remote_stream_response(str(source), range_header, configured_hosts, head_only=head_only)
+    remote_headers = _merge_stream_user_agent(None, client_user_agent)
+    return _remote_stream_response(
+        str(source), range_header, configured_hosts, extra_headers=remote_headers, head_only=head_only
+    )
+
+
+@router.get(
+    "/chapter-image",
+    summary="代理读取章节缩略图",
+    name="mediaserver_chapter_image",
+    response_class=StreamingResponse,
+    response_model=None,
+    responses={
+        404: {"model": _SchemaResponse[None], "description": "章节缩略图不存在"},
+    },
+)
+def stream_chapter_image(
+    itemid: str,
+    index: int,
+    request: Request,
+    userinfo: _SchemaTokenPayload = Depends(verify_resource_token),
+    server: Optional[str] = None,
+) -> StreamingResponse:
+    """
+    代理媒体服务器的章节缩略图，避免把上游凭据传给客户端。
+
+    图片由客户端图片加载器直接请求，因此复用资源 Cookie 鉴权，与 `/system/img` 保持一致。
+
+    :param itemid: 媒体服务器条目标识
+    :param index: 章节在媒体服务器中的图片索引
+    :param request: 当前请求
+    :param server: 可选媒体服务器配置名，精确绑定搜索结果来源
+    :param userinfo: 已验证的资源令牌
+    :return: 章节缩略图流式响应
+    :raises HTTPException: 章节缩略图不存在时返回 404
+    """
+    server_name, item, video_path = _resolve_stream_item(itemid, userinfo.sub, server=server)
+    upstream = (
+        MediaServerChain().get_chapter_image_url(
+            server=server_name, item_id=item.item_id or itemid, index=index
+        )
+        if server_name
+        else None
+    )
+    if not upstream:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到章节缩略图")
+    hosts = _configured_stream_hosts(video_path, include_media_servers=True)
+    validated = _validate_stream_url(upstream, configured_hosts=hosts)
+    return _remote_stream_response(validated, None, hosts)
 
 
 @router.get(
@@ -1373,7 +1499,7 @@ def _browse_user_options(username: Optional[str], server: str) -> dict[str, Any]
 
     :param username: 当前已认证 MoviePilot 用户名
     :param server: 目标媒体服务器配置名
-    :return: 可传递给媒体查询链的用户名和可选绑定令牌
+    :return: 可传递给媒体查询链的用户名、可选绑定令牌及已持久化的远端用户标识
     :raises HTTPException: 已绑定凭据失效或无法解密时
     """
     credential = get_user_mediaserver_credential(username, server, include_invalid=True)
@@ -1381,7 +1507,11 @@ def _browse_user_options(username: Optional[str], server: str) -> dict[str, Any]
         return {"username": username}
     if credential.invalid or not credential.token:
         raise HTTPException(status_code=403, detail="媒体服务器账号绑定已失效，请重新绑定")
-    return {"username": credential.remote_username, "user_token": credential.token}
+    options: dict[str, Any] = {"username": credential.remote_username, "user_token": credential.token}
+    remote_user_id = getattr(credential, "remote_user_id", None)
+    if remote_user_id:
+        options["remote_user_id"] = remote_user_id
+    return options
 
 
 @router.post("/played", summary="修改当前账号已播放状态", response_model=_SchemaResponse[bool])
@@ -1400,12 +1530,185 @@ def set_played(
     credential = get_user_mediaserver_credential(userinfo.username, body.server)
     if credential is None:
         raise HTTPException(status_code=403, detail="请先绑定有效的媒体服务器账号")
+    remote_user_id = getattr(credential, "remote_user_id", None)
     if not MediaServerChain().set_played(
         body.server, body.item_id, played=body.played,
         user_token=credential.token, username=credential.remote_username,
+        **({"remote_user_id": remote_user_id} if remote_user_id else {}),
     ):
         raise HTTPException(status_code=502, detail="媒体服务器未确认修改，请检查账号权限与服务支持")
     return _SchemaResponse(success=True, data=body.played)
+
+
+def _enrich_favorite_play_item(
+    record: MediaServerFavoriteRecord,
+    *,
+    chain: MediaServerChain,
+    username: Optional[str],
+) -> _SchemaMediaServerPlayItem:
+    """
+    将收藏表记录补充为与 `/latest` 一致的播放卡片模型，并实时读取图片与未看集数。
+
+    :param record: 数据库收藏记录快照
+    :param chain: 媒体服务器业务链
+    :param username: 当前登录用户名，用于选用个人媒体服务器绑定凭据
+    :return: 填充实时观看状态（服务器离线时回退快照）的卡片模型
+    """
+    detail: Optional[_SchemaMediaServerItemDetail] = None
+    try:
+        detail = chain.item_detail(
+            server=record.server,
+            item_id=record.item_id,
+            **_browse_user_options(username, record.server),
+        )
+    except Exception:
+        detail = None
+    if detail is not None:
+        item_type = detail.item_type or record.item_type
+        media_type = detail.media_type or record.media_type or item_type
+        return _SchemaMediaServerPlayItem(
+            id=detail.item_id or record.item_id,
+            item_id=detail.item_id or record.item_id,
+            server=detail.server or record.server,
+            server_type=detail.server_type or record.server_type,
+            title=detail.title or record.title,
+            subtitle=detail.subtitle,
+            year=detail.year if detail.year is not None else record.year,
+            type=media_type,
+            item_type=item_type,
+            played=detail.played,
+            unplayed_count=detail.unplayed_count,
+            image=detail.poster or detail.thumb or detail.backdrop,
+            link=detail.play_url or record.link,
+            percent=detail.played_percentage,
+            use_cookies=detail.use_cookies if detail.use_cookies is not None else record.use_cookies,
+        )
+    return _SchemaMediaServerPlayItem(
+        id=record.item_id,
+        item_id=record.item_id,
+        server=record.server,
+        server_type=record.server_type,
+        title=record.title,
+        year=record.year,
+        type=record.media_type or record.item_type,
+        item_type=record.item_type,
+        link=record.link,
+        use_cookies=record.use_cookies,
+    )
+
+
+@router.get("/favorites", summary="当前用户收藏的媒体库条目", response_model=List[_SchemaMediaServerPlayItem])
+def list_favorites(
+    server: Optional[str] = None,
+    count: int = Query(default=20, ge=1, le=100),
+    page: int = Query(default=1, ge=1),
+    userinfo: _SchemaTokenPayload = Depends(verify_token),
+    favorite_service: MediaServerFavoriteService = Depends(get_mediaserver_favorite_service),
+) -> List[_SchemaMediaServerPlayItem]:
+    """
+    按收藏时间倒序返回当前用户的收藏列表，并实时补齐签名海报与剧集未看集数。
+
+    :param server: 可选媒体服务器配置名称过滤
+    :param count: 单页数量上限
+    :param page: 1 基分页页码
+    :param userinfo: 当前已认证 MoviePilot 用户
+    :param favorite_service: 收藏用例服务
+    :return: 与 `/latest` 结构一致的媒体卡片列表
+    """
+    try:
+        records = favorite_service.list_favorites(
+            userinfo.sub,
+            server=server,
+            page=page,
+            count=count,
+        )
+    except MediaServerFavoriteError as err:
+        raise HTTPException(status_code=err.status, detail=str(err)) from err
+    if not records:
+        return []
+    chain = MediaServerChain()
+    return [_enrich_favorite_play_item(record, chain=chain, username=userinfo.username) for record in records]
+
+
+@router.get("/favorites/status", summary="查询单个条目是否已收藏", response_model=_SchemaResponse[bool])
+def get_favorite_status(
+    server: str = Query(..., min_length=1, max_length=120),
+    item_id: str = Query(..., min_length=1, max_length=200),
+    userinfo: _SchemaTokenPayload = Depends(verify_token),
+    favorite_service: MediaServerFavoriteService = Depends(get_mediaserver_favorite_service),
+) -> _SchemaResponse[bool]:
+    """
+    返回当前登录用户是否已收藏指定媒体服务器条目。
+
+    :param server: 媒体服务器配置名称
+    :param item_id: 媒体服务器条目标识
+    :param userinfo: 当前已认证 MoviePilot 用户
+    :param favorite_service: 收藏用例服务
+    :return: data 为收藏状态布尔值
+    """
+    try:
+        favorited = favorite_service.is_favorite(userinfo.sub, server, item_id)
+    except MediaServerFavoriteError as err:
+        raise HTTPException(status_code=err.status, detail=str(err)) from err
+    return _SchemaResponse(success=True, data=favorited)
+
+
+@router.post("/favorite", summary="收藏或取消收藏媒体库条目", response_model=_SchemaResponse[bool])
+def set_favorite(
+    body: _SchemaMediaServerFavoriteRequest,
+    userinfo: _SchemaTokenPayload = Depends(verify_token),
+    favorite_service: MediaServerFavoriteService = Depends(get_mediaserver_favorite_service),
+) -> _SchemaResponse[bool]:
+    """
+    将指定媒体服务器条目标记为当前用户的收藏或取消收藏，持久化到独立收藏表。
+
+    :param body: 收藏请求体（server、item_id、favorite 及可选元数据快照）
+    :param userinfo: 当前已认证 MoviePilot 用户
+    :param favorite_service: 收藏用例服务
+    :return: data 为更新后的目标收藏状态
+    """
+    title = body.title
+    server_type = body.server_type
+    item_type = body.item_type
+    media_type = body.media_type
+    year = body.year
+    link = body.link
+    use_cookies = body.use_cookies
+    if body.favorite and not title:
+        try:
+            detail = MediaServerChain().item_detail(
+                server=body.server,
+                item_id=body.item_id,
+                **_browse_user_options(userinfo.username, body.server),
+            )
+            if detail is not None:
+                title = detail.title
+                server_type = server_type or detail.server_type
+                item_type = item_type or detail.item_type
+                media_type = media_type or detail.media_type
+                year = year or (str(detail.year) if detail.year is not None else None)
+                link = link or detail.play_url
+                if use_cookies is None:
+                    use_cookies = detail.use_cookies
+        except Exception:
+            pass
+    try:
+        result = favorite_service.set_favorite(
+            userinfo.sub,
+            server=body.server,
+            item_id=body.item_id,
+            favorite=body.favorite,
+            title=title,
+            server_type=server_type,
+            item_type=item_type,
+            media_type=media_type,
+            year=year,
+            link=link,
+            use_cookies=use_cookies,
+        )
+    except MediaServerFavoriteError as err:
+        raise HTTPException(status_code=err.status, detail=str(err)) from err
+    return _SchemaResponse(success=True, data=result)
 
 
 @router.get("/latest", summary="最新入库条目", response_model=List[_SchemaMediaServerPlayItem])
@@ -1421,7 +1724,12 @@ def latest(
     观看状态优先使用当前用户绑定的媒体服务器账号，缺失的未看集数保持 None。
     """
     credential = get_user_mediaserver_credential(userinfo.username, server)
-    user_options = {"user_token": credential.token} if credential else {}
+    user_options: dict[str, Any] = {}
+    if credential:
+        user_options["user_token"] = credential.token
+        remote_user_id = getattr(credential, "remote_user_id", None)
+        if remote_user_id:
+            user_options["remote_user_id"] = remote_user_id
     query_username = credential.remote_username if credential else userinfo.username
     if page is None or page < 1:
         return _require_mediaserver_result(
@@ -1458,14 +1766,14 @@ def playing(
     userinfo: _SchemaTokenPayload = Depends(verify_token),
 ) -> Any:
     """
-    获取媒体服务器正在播放条目
+    获取媒体服务器正在播放条目；已绑定个人账号时严格使用绑定令牌，未绑定时按用户名回退。
     """
     return _require_mediaserver_result(
         MediaServerChain().playing(
             server=server,
             count=count,
-            username=userinfo.username,
             query=_RESUME_QUERY,
+            **_browse_user_options(userinfo.username, server),
         )
     )
 
@@ -1479,14 +1787,14 @@ def library(
     count: CompatibleCountParam = None,
 ) -> Any:
     """
-    获取媒体服务器媒体库列表
+    获取媒体服务器媒体库列表；已绑定个人账号时严格使用绑定令牌，未绑定时按用户名回退。
     """
     return _require_mediaserver_result(
         MediaServerChain().librarys(
             server=server,
-            username=userinfo.username,
             hidden=hidden if hidden is not None else False,
             query=_LIBRARY_QUERY,
+            **_browse_user_options(userinfo.username, server),
         )
     )
 
@@ -1550,6 +1858,37 @@ def browse_library(
 
 
 @router.get(
+    "/browse/index",
+    summary="查询按名称排序的媒体库首字母索引",
+    response_model=_SchemaResponse[_SchemaMediaServerBrowseIndex],
+)
+def browse_library_index(
+    query: Annotated[_SchemaMediaServerBrowseIndexQuery, Query()],
+    response: Response,
+    userinfo: _SchemaTokenPayload = Depends(verify_token),
+) -> _SchemaResponse[_SchemaMediaServerBrowseIndex]:
+    """
+    返回当前账号在全库筛选结果中可见的字母和跳转位置。
+
+    :param query: 与媒体库分页相同的范围及筛选条件
+    :param response: 响应对象，用于禁止跨账号 HTTP 缓存
+    :param userinfo: 已验证的当前账号
+    :return: 媒体库名称索引
+    """
+    try:
+        index = MediaServerChain().browse_index(
+            query, account=userinfo.sub or userinfo.username or "",
+            **_browse_user_options(userinfo.username, query.server),
+        )
+    except MediaServerBrowseIndexUnavailable as err:
+        raise HTTPException(status_code=502, detail="媒体服务器索引请求失败") from err
+    if index is None:
+        raise HTTPException(status_code=404, detail="媒体服务器未提供名称索引")
+    response.headers["Cache-Control"] = "private, no-store"
+    return _SchemaResponse(success=True, data=index)
+
+
+@router.get(
     "/filters",
     summary="查询媒体库可用的筛选与排序选项",
     response_model=_SchemaResponse[_SchemaMediaServerFilterOptions],
@@ -1588,13 +1927,15 @@ def item_detail(
     itemid: str,
     server: Optional[str] = None,
     userinfo: _SchemaTokenPayload = Depends(verify_token),
+    favorite_service: Optional[MediaServerFavoriteService] = Depends(get_optional_mediaserver_favorite_service),
 ) -> _SchemaResponse[_SchemaMediaServerItemDetail]:
     """
-    返回电影、剧集、季、集或音乐条目的完整详情（含多版本与音轨字幕轨道）。
+    返回电影、剧集、季、集或音乐条目的完整详情（含多版本、分卷与音轨字幕轨道），并附带当前用户的收藏状态。
 
-    :param itemid: 媒体服务器条目标识
+    :param itemid: 媒体服务器条目标识；Emby/Jellyfin 切换版本时可传该版本自身的条目标识以读取其分卷
     :param server: 可选媒体服务器配置名称；省略时依次查询已启用服务器
     :param userinfo: 已验证的访问令牌
+    :param favorite_service: 可选收藏服务，用于回填当前用户收藏标记
     :return: 条目完整详情
     :raises HTTPException: 未找到条目时返回 404
     """
@@ -1605,6 +1946,15 @@ def item_detail(
             continue
         detail = chain.item_detail(server=server_name, item_id=itemid, **_browse_user_options(userinfo.username, server_name))
         if detail:
+            if favorite_service is not None and userinfo.sub:
+                try:
+                    detail.favorite = favorite_service.is_favorite(
+                        userinfo.sub,
+                        detail.server or server_name,
+                        detail.item_id or itemid,
+                    )
+                except MediaServerFavoriteError:
+                    detail.favorite = None
             return _SchemaResponse(success=True, data=detail)
     raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="未找到媒体服务器条目详情")
 
@@ -1911,7 +2261,9 @@ def bind_account(
             token=clean_token,
         )
     else:
-        if not clean_username or not clean_password:
+        if not clean_username:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="请填写媒体服务器用户名")
+        if server_type == "plex" and not clean_password:
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="请填写媒体服务器用户名和密码")
         auth_result = MediaServerChain().authenticate_user(
             server=payload.server,
@@ -1927,6 +2279,7 @@ def bind_account(
         server=payload.server,
         token=auth_result.token,
         remote_username=auth_result.username or clean_username or userinfo.username,
+        remote_user_id=auth_result.remote_user_id,
         source="manual",
     )
     bindings = list_user_mediaserver_bindings(userinfo.username, configs)

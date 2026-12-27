@@ -119,6 +119,10 @@ class TransferHistorySnapshot:
     :param date: 历史记录的时间文本
     :param files: 本次整理关联文件清单的冻结 JSON 快照
     :param episode_group: 当前媒体使用的剧集组标识
+    :param episode_format: 手动整理使用的集数定位模板
+    :param episode_detail: 手动整理指定的集数
+    :param episode_offset: 手动整理使用的集数偏移表达式
+    :param episode_part: 手动整理指定的分段标识
     """
 
     id: int
@@ -167,6 +171,10 @@ class TransferHistorySnapshot:
     date: Optional[str] = None
     files: Optional[JsonData] = None
     episode_group: Optional[str] = None
+    episode_format: Optional[str] = None
+    episode_detail: Optional[str] = None
+    episode_offset: Optional[str] = None
+    episode_part: Optional[str] = None
 
     def __post_init__(self) -> None:
         """
@@ -222,6 +230,10 @@ class TransferHistoryWrite:
     :param cleanup_error: 下载器清理失败的错误说明
     :param files: 本次整理关联文件清单的JSON 快照
     :param episode_group: 当前媒体使用的剧集组标识
+    :param episode_format: 手动整理使用的集数定位模板
+    :param episode_detail: 手动整理指定的集数
+    :param episode_offset: 手动整理使用的集数偏移表达式
+    :param episode_part: 手动整理指定的分段标识
     """
 
     src: str
@@ -263,6 +275,10 @@ class TransferHistoryWrite:
     cleanup_error: Optional[str] = None
     files: Optional[JsonData] = None
     episode_group: Optional[str] = None
+    episode_format: Optional[str] = None
+    episode_detail: Optional[str] = None
+    episode_offset: Optional[str] = None
+    episode_part: Optional[str] = None
 
     def to_payload(self) -> dict[str, object]:
         """
@@ -308,6 +324,22 @@ class TransferHistoryQueryPort(Protocol):
     """
     宿主整理、历史、Agent 和工作流所需的类型化查询端口。
     """
+
+    async def async_template_page(
+        self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,
+        latest_only: bool = False,
+    ) -> tuple[list[TransferHistorySnapshot], int]:
+        """
+        管理员通知选择器在数据库分页前按媒体身份合并，只返回每组最新记录。
+
+        :param page: 从一开始的页码
+        :param count: 每页记录上限
+        :param media_type: 电影、电视剧或音乐；省略表示全部
+        :param keyword: 标题的字面包含检索
+        :param latest_only: 仅查询最新一条，结果总数为零或一
+        :return: 当前页的会话外快照和去重后的精确总数；仅包含成功记录
+        """
+        ...
 
     def get(self, history_id: int) -> Optional[TransferHistorySnapshot]:
         """

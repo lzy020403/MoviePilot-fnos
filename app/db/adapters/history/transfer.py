@@ -154,6 +154,10 @@ def project_transfer_history(record: object) -> TransferHistorySnapshot:
         date=getattr(record, "date", None),
         files=deepcopy(getattr(record, "files", None)),
         episode_group=getattr(record, "episode_group", None),
+        episode_format=getattr(record, "episode_format", None),
+        episode_detail=getattr(record, "episode_detail", None),
+        episode_offset=getattr(record, "episode_offset", None),
+        episode_part=getattr(record, "episode_part", None),
     )
 
 
@@ -161,6 +165,26 @@ class TransactionalTransferHistoryRepository:
     """
     为整理、Agent、工作流和历史接口创建短生命周期 Session。
     """
+
+    async def async_template_page(
+        self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,
+        latest_only: bool = False,
+    ) -> tuple[list[TransferHistorySnapshot], int]:
+        """
+        在独立短异步会话中读取合并后的通知上下文页，不提交或修改历史。
+
+        :param page: 从一开始的页码
+        :param count: 每页记录上限
+        :param media_type: 可选媒体类型筛选
+        :param keyword: 可选字面包含关键词
+        :param latest_only: 仅查询最新一条，结果总数为零或一
+        :return: 脱离 ORM 的最新记录快照及去重后的总数
+        """
+        async with self._async_session() as session:
+            records, total = await TransferHistoryOper(session).async_template_page(
+                page=page, count=count, media_type=media_type, keyword=keyword, latest_only=latest_only,
+            )
+            return [project_transfer_history(record) for record in records], total
 
     def __init__(
         self,

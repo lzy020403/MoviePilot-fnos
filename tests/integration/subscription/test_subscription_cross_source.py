@@ -8,8 +8,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from app.api.endpoints.media import media_status
+from app.api.endpoints import media
 from app.api.endpoints.subscribe import subscribe_media_identity
+from app.application.subscription.cards import MediaStatusService, SubscriptionCandidate
 from app.application.subscription.contract import SubscriptionIdentity, SubscriptionSnapshot
 from app.application.subscription.lookup import SubscriptionIdentityLookup
 from app.application.subscription.query import SubscriptionQueryService
@@ -25,6 +26,7 @@ from app.db.session import SessionFactory, async_session_scope
 from app.db.uow import SqlAlchemyAsyncUnitOfWork
 from app.domain.context import MediaInfo
 from app.domain.metainfo import MetaInfo
+from app.schemas.mapping import MediaMapping
 from app.schemas.media import MediaStatusQuery
 from app.schemas.types import MediaSource, MediaType
 
@@ -288,7 +290,7 @@ async def test_batch_skips_duplicate_season_and_creates_remaining_season(db, pro
 
 
 @pytest.mark.asyncio
-async def test_detail_and_card_status_use_projection_before_title_fallback(projection):
+async def test_detail_and_card_status_use_projection_before_title_fallback(projection, monkeypatch):
     """
     详情与卡片在标题不同、未提供年份时也能显示已订阅，并保留当前用户及季模式。
     """
@@ -302,10 +304,26 @@ async def test_detail_and_card_status_use_projection_before_title_fallback(proje
     result = await subscribe_media_identity("259140", MediaSource.TMDB, season=2, title="新來源標題",
                                             mtype=MediaType.TV, query=query, current_user=actor)
     assert result.id == 73
-    statuses = await media_status([
+    # 完整详情允许转换，卡片只读已确认关系，不能再次拉取详情。
+    _, asynchronous, _ = projection
+    asynchronous.assert_awaited_once()
+    local = MediaMapping(media_source=MediaSource.Bangumi, media_id="637802",
+                         type="tv", season=2, tmdb_id=259140, tmdb_type="tv", tmdb_season=2)
+    cached = Mock(return_value=(local,))
+    monkeypatch.setattr(media, "get_media_mapping_port", lambda: SimpleNamespace(cached_mappings=cached))
+    candidate = SubscriptionCandidate(
+        "bangumi", "637802", record.name, record.year, record.type, 2, None, None, 0, 0,
+    )
+    subscriptions = SimpleNamespace(async_card_subscriptions=AsyncMock(return_value=[candidate]))
+    service = MediaStatusService(SimpleNamespace(async_card_items=AsyncMock(return_value=[])), subscriptions)
+    statuses = await media.media_status([
         MediaStatusQuery(media_source=MediaSource.TMDB, media_id="259140", season=2, mtype=MediaType.TV),
-    ], SimpleNamespace(find_item=AsyncMock(return_value=None)), query, actor)
+    ], service, actor)
     assert statuses[0].subscribed is True and statuses[0].seasons == {2: "normal"}
+    subscriptions.async_card_subscriptions.assert_awaited_once_with(
+        {"259140", "637802"}, set(), username="alice", owner_identity=None,
+    )
+    asynchronous.assert_awaited_once()
     repository.async_list_by_title.assert_not_awaited()
     repository.async_list.assert_awaited_once()
 
@@ -336,3 +354,145 @@ async def test_anilist_projection_uses_native_dispatch_and_season_aliases(async_
     assert "青之蘆葦" in matched["meta_names"]
     assert matched["year"] == "2026" and matched["season"] == 2
     assert "season" not in target
+
+
+def test_sequel_tmdb_conversion_rejects_prequel_season_one_and_infers_matching_season():
+    """
+    续集豆瓣订阅转 TMDB 时，若目标仅有早年前作季则保留原身份；存在对应年份续季则自动绑定该季。
+    """
+    douban_sequel = MediaInfo(
+        media_source=MediaSource.Douban,
+        media_id="34607563",
+        douban_id="34607563",
+        type=MediaType.TV,
+        title="第二个信号",
+        year="2026",
+        seasons={1: list(range(1, 17))},
+        season_years={1: "2026"},
+    )
+    prequel_only = MediaInfo(
+        tmdb_info={
+            "id": 64840,
+            "media_type": MediaType.TV,
+            "name": "信号",
+            "first_air_date": "2016-01-22",
+            "seasons": [{"season_number": 1, "air_date": "2016-01-22", "episode_count": 16}],
+        }
+    )
+    context = _SubscribeCreateContext(
+        title="第二个信号", year="2026", mtype=MediaType.TV, episode_group=None, season=None,
+        channel=None, source=None, userid=None, username="alice", message=False, exist_ok=False,
+        options={}, explicit_identity=True, media_source=MediaSource.Douban, media_id="34607563",
+        requested_music_type=None, metainfo=MetaInfo("第二个信号"), mediainfo=douban_sequel,
+    )
+
+    SubscribeCreateOwner._SubscribeChain__apply_converted_subscribe_media(
+        context, MediaSource.Douban, "34607563", {"id": 64840}, prequel_only,
+    )
+    assert context.mediainfo is douban_sequel
+    assert context.season is None
+
+    with_season_two = MediaInfo(
+        tmdb_info={
+            "id": 64840,
+            "media_type": MediaType.TV,
+            "name": "信号",
+            "first_air_date": "2016-01-22",
+            "seasons": [
+                {"season_number": 1, "air_date": "2016-01-22", "episode_count": 16},
+                {"season_number": 2, "air_date": "2026-06-01", "episode_count": 16},
+            ],
+        }
+    )
+    SubscribeCreateOwner._SubscribeChain__apply_converted_subscribe_media(
+        context, MediaSource.Douban, "34607563", {"id": 64840}, with_season_two,
+    )
+    assert context.mediainfo is with_season_two
+    assert context.season == 2
+
+
+def test_metadata_identity_retry_rejects_mismatched_prequel_season():
+    """
+    元数据巡检重试豆瓣续集转 TMDB 时，目标季首播年份与订阅年份冲突不得静默覆盖。
+    """
+    record = _record(
+        MediaSource.Douban,
+        name="第二个信号",
+        year="2026",
+        media_id="34607563",
+        season=1,
+    )
+    prequel_tmdb = MediaInfo(
+        tmdb_info={
+            "id": 64840,
+            "media_type": MediaType.TV,
+            "name": "信号",
+            "first_air_date": "2016-01-22",
+            "seasons": [{"season_number": 1, "air_date": "2016-01-22", "episode_count": 16}],
+        }
+    )
+    media = SimpleNamespace(
+        convert_media_identity=Mock(return_value={"id": 64840}),
+        recognize_media=Mock(return_value=prequel_tmdb),
+    )
+    apply_update = Mock()
+    owner = SimpleNamespace(
+        _SubscribeChain__is_tmdb_recognize_source=lambda: True,
+        _SubscribeChain__apply_subscribe_update=apply_update,
+    )
+
+    result = SubscribeMetadataOwner._retry_subscribe_media_identity(
+        owner, record, MetaInfo("第二个信号"), lambda: media,
+    )
+
+    assert result is None
+    apply_update.assert_not_called()
+
+
+def test_infer_tv_season_by_year_and_resolve_converted_tmdb_target_edges():
+    """
+    年份季号推断和转换年份校验应正确处理近一年匹配、歧义季、电影冲突与未知类型边界。
+    """
+    near_match_tv = MediaInfo(
+        media_source=MediaSource.TMDB,
+        media_id="64840",
+        type=MediaType.TV,
+        title="信号",
+        year="2016",
+        season_years={1: "2016", 2: "2026"},
+    )
+    assert identity_owner.infer_tv_season_by_year(near_match_tv, "2025") == 2
+    assert identity_owner.infer_tv_season_by_year(near_match_tv, None) is None
+
+    ambiguous_tv = MediaInfo(
+        media_source=MediaSource.TMDB,
+        media_id="100",
+        type=MediaType.TV,
+        title="同年双季",
+        year="2026",
+        season_years={1: "2026", 2: "2026"},
+    )
+    assert identity_owner.infer_tv_season_by_year(ambiguous_tv, "2026") is None
+    assert identity_owner.resolve_converted_tmdb_target(
+        source_year="2026", requested_season=None, projected_season=None, converted=ambiguous_tv,
+    ) == (True, None)
+
+    prequel_movie = MediaInfo(
+        media_source=MediaSource.TMDB, media_id="10", type=MediaType.MOVIE, title="旧版电影", year="2016",
+    )
+    assert identity_owner.resolve_converted_tmdb_target(
+        source_year="2026", requested_season=None, projected_season=None, converted=prequel_movie,
+    ) == (False, None)
+    assert identity_owner.resolve_converted_tmdb_target(
+        source_year="2017", requested_season=None, projected_season=None, converted=prequel_movie,
+    ) == (True, None)
+
+    unknown_media = MediaInfo(
+        media_source=MediaSource.TMDB, media_id="11", type=MediaType.UNKNOWN, title="未知类型", year="2016",
+    )
+    assert identity_owner.resolve_converted_tmdb_target(
+        source_year="2026", requested_season=None, projected_season=None, converted=unknown_media,
+    ) == (True, None)
+    assert identity_owner.resolve_converted_tmdb_target(
+        source_year=None, requested_season=None, projected_season=3, converted=near_match_tv,
+    ) == (True, 3)

@@ -58,9 +58,20 @@ def call_policy_hook(
 
 def _normalize_policy_arguments(tool: Any, arguments: Mapping[str, Any]) -> dict[str, Any]:
     """
-    为策略生成 Pydantic 规范化副本，不改变真实执行参数。
+    为策略生成规范化参数副本，不改变真实执行参数。
+
+    工具提供 ``canonical_arguments`` 时优先按实际执行合同规范化，避免策略观测
+    与执行器在字符串请求体或标量布尔转换上产生语义偏差。
     """
     raw_arguments = dict(arguments or {})
+    canonicalize = getattr(tool, "canonical_arguments", None)
+    if callable(canonicalize):
+        try:
+            normalized = canonicalize(raw_arguments)
+            if isinstance(normalized, dict):
+                return normalized
+        except (AttributeError, TypeError, ValueError, ValidationError):
+            pass
     args_schema = getattr(tool, "args_schema", None)
     if not args_schema:
         return raw_arguments
@@ -152,6 +163,7 @@ class AgentToolPolicyOrchestrator:
         )
         logger.debug(
             f"Agent工具策略: tool={tool_name}, origin={context.origin.value}, "
+            f"session_id={context.session_id}, user_id={context.user_id}, "
             f"decision={decision.reason_code}, input={input_summary}"
         )
         return observation
@@ -183,7 +195,8 @@ class AgentToolPolicyOrchestrator:
         )
         logger.info(
             f"Agent工具执行结果: tool={receipt.tool_name}, "
-            f"origin={receipt.origin.value}, shadow={receipt.decision.shadow}, "
+            f"origin={receipt.origin.value}, session_id={observation.invocation.session_id}, "
+            f"principal={observation.invocation.principal.principal_id}, shadow={receipt.decision.shadow}, "
             f"duration_ms={receipt.duration_ms}, outcome={outcome.value}, result={result_summary}"
         )
         return receipt
@@ -235,7 +248,8 @@ class AgentToolPolicyOrchestrator:
         )
         logger.error(
             f"Agent工具执行失败: tool={receipt.tool_name}, "
-            f"origin={receipt.origin.value}, shadow={receipt.decision.shadow}, "
+            f"origin={receipt.origin.value}, session_id={observation.invocation.session_id}, "
+            f"principal={observation.invocation.principal.principal_id}, shadow={receipt.decision.shadow}, "
             f"duration_ms={receipt.duration_ms}, error={error_summary}, "
             f"external_may_continue={receipt.external_may_continue}, "
             f"needs_reconcile={receipt.needs_reconcile}"

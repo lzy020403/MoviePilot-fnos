@@ -13,6 +13,7 @@ from app.application.mediaserver import MediaServerQueryError
 from app.application.subscription import priority as _priority
 from app.application.subscription.activity import activity_time, subscription_activity_scope
 from app.application.subscription.contract import (
+    SubscriptionCompletionConflictError,
     SubscriptionSnapshot,
     build_subscribe_meta,
     resolve_subscribe_media_type,
@@ -35,6 +36,7 @@ from app.domain.context import (
 from app.domain.meta.metabase import MetaBase
 from app.runtime.events import eventmanager
 from app.runtime.execution import await_task_to_terminal
+from app.runtime.features import media_enabled
 from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
 from app.runtime.tasks import get_task_registry
@@ -106,7 +108,8 @@ class SubscribeRefreshOwner(SubscribeMetadataOwner):
         :param _stop_event: 异步宿主取消本轮时停止接纳新站点，等待已接受工作真实结束
         """
         # 触发刷新站点资源，从缓存中匹配订阅
-        sites = self.get_subscribed_sites(mtype)
+        music_sites: set[int] = set()
+        sites = self.get_subscribed_sites(mtype, music_sites=music_sites)
         if sites is None:
             if progress_callback:
                 progress_callback(value=100, text="没有订阅需要刷新")
@@ -151,11 +154,11 @@ class SubscribeRefreshOwner(SubscribeMetadataOwner):
         torrents_chain = TorrentsChain()
         started_at = activity_time()
         try:
-            candidates = torrents_chain.refresh(
+            candidates = torrents_chain.refresh_for_match(
                 sites=sites,
                 progress_callback=_update_refresh_progress if progress_callback else None,
                 # 存在音乐订阅时额外抓取站点音乐专用入口，音乐不一定在默认种子首页
-                include_music=self.has_music_subscribe(mtype),
+                music_sites=music_sites,
                 site_observer=site_facts.append,
             )
         except Exception:
@@ -200,6 +203,8 @@ class SubscribeRefreshOwner(SubscribeMetadataOwner):
         """
         定时检查订阅，更新订阅信息
 
+        完成快照失效时只跳过当前订阅，其他执行异常继续向上传播。
+
         :param progress_callback: 定时服务进度更新回调
         :param reconcile_completion: 是否复用本次新鲜媒体事实执行独立完成对账
         :param mtype: 可选媒体类型，省略时检查所有类型
@@ -207,7 +212,7 @@ class SubscribeRefreshOwner(SubscribeMetadataOwner):
         repository = self.subscription_repository
         # 检查订阅前先核对待确认提交，确保延迟出现在下载器的任务及时补记历史并更新订阅状态。
         _reconcile_pending_downloads_if_available(self)
-        subscribes = repository.list()
+        subscribes = [item for item in repository.list() if media_enabled(item.type)]
         if mtype is not None:
             subscribes = [subscribe for subscribe in subscribes if subscribe.type == mtype]
         fresh_fact_lease = FreshFactLease()
@@ -233,12 +238,18 @@ class SubscribeRefreshOwner(SubscribeMetadataOwner):
                             "current": subscribe.id,
                         },
                     )
-                updated_subscribe = self._check_subscription(
-                    subscribe,
-                    fresh_fact_lease,
-                    reconcile_completion=reconcile_completion,
-                    media_chain_factory=MediaChain,
-                )
+                try:
+                    updated_subscribe = self._check_subscription(
+                        subscribe,
+                        fresh_fact_lease,
+                        reconcile_completion=reconcile_completion,
+                        media_chain_factory=MediaChain,
+                    )
+                except SubscriptionCompletionConflictError as err:
+                    logger.warning(
+                        f"跳过失效订阅的元数据更新：id={subscribe.id}，标题={subscribe.name}，原因：{err}"
+                    )
+                    continue
                 if updated_subscribe is None:
                     continue
                 logger.info(f"{updated_subscribe.name} 订阅元数据更新完成")
@@ -714,18 +725,38 @@ class SubscribeRefreshOwner(SubscribeMetadataOwner):
         if not update_data:
             return {"scene": scene, "updated": False, "fields": [], "reason": "unsupported_subscribe_type"}
 
-        subscribe = self._SubscribeChain__apply_subscribe_update(subscribe, update_data)
+        effective_data = {
+            key: value
+            for key, value in update_data.items()
+            if getattr(subscribe, key, None) != value
+        }
+        if not effective_data:
+            logger.debug(
+                f"订阅 {subscribe.id} 进度无变化，跳过空写：scene={scene}，"
+                f"lack_episode={subscribe.lack_episode}，current_priority={subscribe.current_priority}"
+            )
+            return {
+                "scene": scene,
+                "updated": False,
+                "fields": [],
+                "lack_episode": subscribe.lack_episode,
+                "current_priority": subscribe.current_priority,
+                "reason": "unchanged",
+                "subscribe": subscribe,
+            }
+
+        subscribe = self._SubscribeChain__apply_subscribe_update(subscribe, effective_data)
         logger.info(
-            f"订阅 {subscribe.id} 进度刷新：scene={scene}，fields={list(update_data)}，"
+            f"订阅 {subscribe.id} 进度刷新：scene={scene}，fields={list(effective_data)}，"
             f"lack_episode {old_lack_episode}->{subscribe.lack_episode}，"
             f"current_priority {old_current_priority}->{subscribe.current_priority}，reason=updated"
         )
         return {
             "scene": scene,
             "updated": True,
-            "fields": list(update_data),
-            "lack_episode": update_data.get("lack_episode", subscribe.lack_episode),
-            "current_priority": update_data.get("current_priority", subscribe.current_priority),
+            "fields": list(effective_data),
+            "lack_episode": effective_data.get("lack_episode", subscribe.lack_episode),
+            "current_priority": effective_data.get("current_priority", subscribe.current_priority),
             "reason": "updated",
             "subscribe": subscribe,
         }
@@ -734,6 +765,8 @@ class SubscribeRefreshOwner(SubscribeMetadataOwner):
         """
         按主程序口径重新计算并持久化订阅进度。
         """
+        if not media_enabled(subscribe.type):
+            return {}
         if subscribe.type != MediaType.TV.value:
             return {"scene": scene, "updated": False, "fields": [], "reason": "unsupported_subscribe_type"}
 

@@ -2,8 +2,10 @@
 音乐来源、目录搜索与详情路由 owner。
 """
 
+from __future__ import annotations
+
 from copy import deepcopy
-from typing import Any, Iterable, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, Iterable, Optional, Union, cast
 
 from app.application.configuration import get_chain_runtime_config_snapshot
 from app.application.music.catalog import MusicCatalogService
@@ -18,6 +20,7 @@ from app.domain.context import (
 )
 from app.domain.meta.metamusic import MetaMusic
 from app.foundation.text import convert as zhconv_convert
+from app.runtime.features import music_enabled
 from app.runtime.log import logger
 from app.schemas.media import normalize_media_source, resolve_media_identity
 from app.schemas.types import (
@@ -27,6 +30,9 @@ from app.schemas.types import (
     MediaType,
     MusicEntityType,
 )
+
+if TYPE_CHECKING:
+    from app.application.music.artistnames import MusicArtistNameNormalizer
 
 
 class MediaCatalogOwner(_MediaOwnerBase):
@@ -110,13 +116,32 @@ class MediaCatalogOwner(_MediaOwnerBase):
         """
         逐位转换艺术家名称，保留多艺术家结果的身份边界。
         """
+        use_canonical_names = get_chain_runtime_config_snapshot().music_artist_canonical_name
         return [
             cls._simplify_music_artist_name(
                 str(name),
-                cls._music_artist_aliases(info, index),
+                [] if use_canonical_names else cls._music_artist_aliases(info, index),
             )
             for index, name in enumerate(info.artists or [])
         ]
+
+    def _music_artist_name_normalizer(self) -> MusicArtistNameNormalizer | None:
+        """
+        通过 MusicBrainz 来源链和注入仓储构造整理期艺人规范名解析器。
+        """
+        repository = getattr(self, "music_artist_alias_repository", None)
+        if not repository:
+            return None
+        from app.application.music.artistnames import MusicArtistNameNormalizer
+
+        chain = MusicBrainzChain()
+        return MusicArtistNameNormalizer(
+            repository=repository,
+            lookup_artist=chain.lookup_music_artist,
+            search_artists=chain.search_music_artist_aliases,
+            debug=logger.debug,
+            name_fallback=get_chain_runtime_config_snapshot().music_artist_name_fallback,
+        )
 
     @staticmethod
     def _music_source_chain(
@@ -204,6 +229,8 @@ class MediaCatalogOwner(_MediaOwnerBase):
         """
         按一个或多个音乐来源搜索候选，未指定时使用 MusicBrainz。
         """
+        if not music_enabled():
+            return []
         if music_types is not None:
             return self._music_catalog().search(
                 MetaMusic.parse_query(query),
@@ -229,6 +256,8 @@ class MediaCatalogOwner(_MediaOwnerBase):
         """
         并行搜索一个或多个音乐来源，单一来源失败不影响其它结果。
         """
+        if not music_enabled():
+            return []
         if music_types is not None:
             return await self._music_catalog().async_search(
                 MetaMusic.parse_query(query),
@@ -346,6 +375,8 @@ class MediaCatalogOwner(_MediaOwnerBase):
         """
         通过固定来源链同步识别音乐实体。
         """
+        if not music_enabled():
+            return None
         source = normalize_media_source(media_source)
         normalized_id = str(media_id).strip() if media_id is not None else None
         if not source or normalized_id == "0":
@@ -381,6 +412,8 @@ class MediaCatalogOwner(_MediaOwnerBase):
         """
         通过固定来源链异步识别音乐实体。
         """
+        if not music_enabled():
+            return None
         source = normalize_media_source(media_source)
         normalized_id = str(media_id).strip() if media_id is not None else None
         if not source or normalized_id == "0":
@@ -416,6 +449,8 @@ class MediaCatalogOwner(_MediaOwnerBase):
         """
         按音乐来源和原生 ID 同步获取专辑详情，按开关转换专辑及曲目文本。
         """
+        if not music_enabled():
+            return None
         source, normalized_id = resolve_media_identity(media_source=media_source, media_id=media_id)
         if not source or not normalized_id:
             return None
@@ -448,6 +483,8 @@ class MediaCatalogOwner(_MediaOwnerBase):
         """
         按音乐来源和原生 ID 异步获取专辑详情，按开关转换专辑及曲目文本。
         """
+        if not music_enabled():
+            return None
         source, normalized_id = resolve_media_identity(media_source=media_source, media_id=media_id)
         if not source or not normalized_id:
             return None
@@ -478,6 +515,8 @@ class MediaCatalogOwner(_MediaOwnerBase):
         """
         按音乐来源读取指定专辑的关联条目。
         """
+        if not music_enabled():
+            return []
         source, normalized_id = resolve_media_identity(media_source=media_source, media_id=media_id)
         if not source or not normalized_id:
             return []
@@ -497,6 +536,8 @@ class MediaCatalogOwner(_MediaOwnerBase):
         """
         按音乐来源读取艺术家详情。
         """
+        if not music_enabled():
+            return None
         source, normalized_id = resolve_media_identity(media_source=media_source, media_id=media_id)
         if not source or not normalized_id:
             return None
@@ -520,6 +561,8 @@ class MediaCatalogOwner(_MediaOwnerBase):
         """
         按音乐来源分页读取艺术家的专辑目录。
         """
+        if not music_enabled():
+            return []
         source, normalized_id = resolve_media_identity(media_source=media_source, media_id=media_id)
         if not source or not normalized_id:
             return []
@@ -540,6 +583,8 @@ class MediaCatalogOwner(_MediaOwnerBase):
         """
         按音乐来源读取关联艺术家。
         """
+        if not music_enabled():
+            return []
         source, normalized_id = resolve_media_identity(media_source=media_source, media_id=media_id)
         if not source or not normalized_id:
             return []

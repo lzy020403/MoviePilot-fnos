@@ -11,10 +11,16 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.endpoints import mediaserver
+from app.application.mediaserver import (
+    MediaServerBrowseIndexUnavailable,
+    MediaServerBrowseName,
+    build_media_server_browse_index,
+)
 from app.chain.mediaserver import MediaServerChain
 from app.modules._base.embybrowse import (
     EmbyBrowseConfig,
     emby_browse_items,
+    emby_browse_names,
     emby_filter_options,
     emby_item_detail,
     emby_report_progress,
@@ -36,6 +42,8 @@ from app.modules._base.plexbrowse import (
     plex_subtitle_url,
 )
 from app.schemas.mediaserver import (
+    MediaServerBrowseIndex,
+    MediaServerBrowseIndexQuery,
     MediaServerBrowseItem,
     MediaServerBrowsePage,
     MediaServerChapter,
@@ -46,19 +54,24 @@ from app.schemas.mediaserver import (
     MediaServerMediaStream,
     MediaServerPerson,
 )
+from app.schemas.system import MediaServerConf
 from app.schemas.token import TokenPayload
 from app.schemas.types import MediaSource, MediaType
 
 
 def _mock_response(payload: object, status_code: int = 200) -> Mock:
-    """构造简易 HTTP 响应桩对象。"""
+    """
+    构造可控制响应体和状态码的 HTTP 响应替身。
+    """
     resp = Mock(status_code=status_code)
     resp.json.return_value = payload
     return resp
 
 
 def _emby_config(http_mock: Mock) -> EmbyBrowseConfig:
-    """构造用于单测的 Emby 协议配置。"""
+    """
+    构造使用受控 HTTP 替身的 Emby 协议配置。
+    """
     return EmbyBrowseConfig(
         host="http://emby.test/",
         api_key="test-key",
@@ -70,6 +83,194 @@ def _emby_config(http_mock: Mock) -> EmbyBrowseConfig:
         request_factory=lambda: http_mock,
         play_url_builder=lambda item_id: f"http://emby.test/web/index.html#!/item?id={item_id}",
     )
+
+
+@pytest.mark.parametrize("server_type,api_prefix", [("emby", "emby/"), ("jellyfin", "")])
+def test_browse_names_covers_all_pages_with_matching_filters(server_type: str, api_prefix: str) -> None:
+    """
+    使用当前浏览账号读取全库名称，简繁和中英混排名按拼音定位。
+
+    :param server_type: Emby 系协议实现
+    :param api_prefix: 对应媒体服务器的请求路径前缀
+    """
+    http = Mock()
+    cfg = EmbyBrowseConfig(
+        host="http://media.test/", api_key="viewer", user_id="bound-1", server_type=server_type,
+        api_prefix=api_prefix, request_factory=lambda: http,
+    )
+    rows = [
+        {"Id": "007", "Name": "００７", "Type": "BoxSet"},
+        {"Id": "ba", "Name": "《霸王别姬》", "Type": "BoxSet"},
+        *({"Id": f"movie-{n}", "Name": f"Movie {n}", "Type": "BoxSet"} for n in range(198)),
+        {"Id": "cq", "Name": "重慶森林", "Type": "BoxSet"},
+        {"Id": "ca", "Name": "長安十二時辰", "Type": "BoxSet"},
+        {"Id": "star", "Name": "星際迷航 Star Trek", "Type": "BoxSet"},
+        {"Id": "translated", "Name": "Été", "Type": "BoxSet"},
+    ]
+    http.get_res.side_effect = [
+        _mock_response({"Items": rows[:200], "TotalRecordCount": len(rows)}),
+        _mock_response({"Items": rows[200:], "TotalRecordCount": len(rows)}),
+    ]
+    query = MediaServerBrowseIndexQuery(
+        server="Home", library_id="collections", item_type="BoxSet",
+        genre="科幻", played_filter="played", year=1999, keyword="片名",
+    )
+    read_cache = Mock(return_value={"cq": ("旧片名", "J"), "star": ("星際迷航 Star Trek", "X")})
+    result = build_media_server_browse_index(emby_browse_names(cfg, query), read_cache)
+    assert {row.letter: (row.offset, row.item_id) for row in result.entries} == {
+        "#": (0, "007"), "B": (1, "ba"), "C": (200, "cq"),
+        "E": (203, "translated"), "M": (2, "movie-0"), "X": (202, "star"),
+    }
+    assert read_cache.call_count == 2
+    assert [call.args[1]["StartIndex"] for call in http.get_res.call_args_list] == [0, 200]
+    for call in http.get_res.call_args_list:
+        assert call.args[0] == f"http://media.test/{api_prefix}Users/bound-1/Items"
+        params = call.args[1]
+        assert params["EnableImages"] == params["EnableUserData"] == "false"
+        assert params["IncludeItemTypes"] == "BoxSet"
+        assert params["Genres"] == "科幻"
+        assert params["Years"] == "1999"
+        assert params["SearchTerm"] == "片名"
+        assert params["Filters"] == "IsPlayed"
+        assert params["SortBy"] == "SortName"
+        assert "Fields" not in params
+
+
+def test_browse_index_route_uses_current_binding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    全库索引复用海报 API 的当前用户绑定规则，刷新选项与筛选作为查询参数传入。
+
+    :param monkeypatch: 替换业务链和账号凭据读取
+    """
+    chain = Mock()
+    chain.browse_index.return_value = MediaServerBrowseIndex(entries=[
+        {"letter": "C", "offset": 200, "item_id": "collection-1"},
+    ])
+    mock_cred = Mock(return_value=SimpleNamespace(
+        invalid=False, token="synthetic", remote_username="viewer", remote_user_id="remote-user",
+    ))
+    monkeypatch.setattr(mediaserver, "MediaServerChain", lambda: chain)
+    monkeypatch.setattr(mediaserver, "get_user_mediaserver_credential", mock_cred)
+    app = FastAPI()
+    app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
+    app.dependency_overrides[mediaserver.verify_token] = lambda: TokenPayload(sub=3, username="local-viewer")
+    with TestClient(app) as client:
+        resp = client.get("/api/v1/mediaserver/browse/index", params={
+            "server": "Home", "library_id": "collections", "item_type": "BoxSet", "refresh": "true",
+        })
+        assert resp.status_code == 200
+        assert resp.headers["cache-control"] == "private, no-store"
+        assert resp.json()["data"]["entries"] == [{"letter": "C", "offset": 200, "item_id": "collection-1"}]
+        mock_cred.assert_called_once_with("local-viewer", "Home", include_invalid=True)
+        chain.browse_index.assert_called_once_with(
+            MediaServerBrowseIndexQuery(server="Home", library_id="collections", item_type="BoxSet", refresh=True),
+            account=3, username="viewer", user_token="synthetic", remote_user_id="remote-user",
+        )
+        mock_cred.return_value.invalid = True
+        assert client.get("/api/v1/mediaserver/browse/index", params={"server": "Home"}).status_code == 403
+        assert chain.browse_index.call_count == 1
+
+
+@pytest.fixture
+def browse_index_chain(monkeypatch: pytest.MonkeyPatch) -> MediaServerChain:
+    """
+    配置媒体库索引的模块调用边界和可控同步缓存。
+    """
+    monkeypatch.setattr("app.chain.mediaserver.get_mediaserver_configs", lambda: [
+        MediaServerConf(name="Index test", type="jellyfin", enabled=True),
+    ])
+    chain = object.__new__(MediaServerChain)
+    monkeypatch.setattr(chain, "run_module", Mock())
+    monkeypatch.setattr(chain, "media_server_repository", Mock(), raising=False)
+    return chain
+
+
+def test_chain_browse_index_caches_only_the_current_binding_and_filters(
+    browse_index_chain: MediaServerChain,
+) -> None:
+    """
+    同一筛选和绑定复用索引，登录身份、绑定或筛选变化后重新读取授权名称。
+    """
+    chain = browse_index_chain
+    module = chain.run_module
+    module.return_value = [
+        [MediaServerBrowseName(0, "one", "００７", "BoxSet")],
+        [MediaServerBrowseName(207, "two", "重慶森林", "BoxSet")],
+    ]
+    read_initials = chain.media_server_repository.get_browse_initials
+    read_initials.return_value = {"two": ("过期片名", "G")}
+    query = MediaServerBrowseIndexQuery(server="Index test", library_id="boxes", genre="科幻", sort_order="desc")
+    binding = {"username": "viewer", "user_token": "bound", "remote_user_id": "remote-user"}
+    result = chain.browse_index(query, account=301, **binding)
+    assert result is not None
+    assert [(row.letter, row.offset, row.item_id) for row in result.entries] == [
+        ("#", 0, "one"), ("C", 207, "two"),
+    ]
+    assert [call.args for call in read_initials.call_args_list] == [
+        ("Index test", ["one"]), ("Index test", ["two"]),
+    ]
+    assert chain.browse_index(query, account=301, **binding) == result
+    module.assert_called_once_with("mediaserver_browse_names", server="Index test", query=query, **binding)
+
+    chain.browse_index(query, account=302, **binding)
+    chain.browse_index(query, account=301, **(binding | {"user_token": "renewed-bound"}))
+    chain.browse_index(query.model_copy(update={"genre": "剧情"}), account=301, **binding)
+    refreshed = query.model_copy(update={"refresh": True})
+    chain.browse_index(refreshed, account=301, **binding)
+    assert module.call_count == 5
+    assert chain.browse_index(query, account=301, **binding) == result
+    assert chain.browse_index(query.model_copy(update={"server": "Unknown"}), account=301, **binding) is None
+    assert module.call_count == 5
+
+
+def test_chain_browse_index_passes_raw_offsets_to_legacy_adapter(browse_index_chain: MediaServerChain) -> None:
+    """
+    无名称投影的适配器沿用可见卡片的分页，优先用服务端原始起点。
+    """
+    chain = browse_index_chain
+    module = chain.run_module
+    module.side_effect = [
+        None,
+        MediaServerBrowsePage(items=[MediaServerBrowseItem(item_id="one", title="長安")],
+                              has_more=True, next_start_index=24),
+        MediaServerBrowsePage(items=[MediaServerBrowseItem(item_id="two", title="霸王别姬")], has_more=True),
+        MediaServerBrowsePage(items=[MediaServerBrowseItem(item_id="three", title="星際迷航")]),
+    ]
+    chain.media_server_repository.get_browse_initials.return_value = {}
+    query = MediaServerBrowseIndexQuery(server="Index test", library_id="fallback", year=1999)
+    result = chain.browse_index(query, account=310, username="viewer", user_token="legacy", remote_user_id="remote")
+    assert result is not None
+    assert [(row.letter, row.offset) for row in result.entries] == [("B", 24), ("C", 0), ("X", 25)]
+    page_calls = module.call_args_list[1:]
+    assert [call.kwargs["start_index"] for call in page_calls] == [0, 24, 25]
+    for call in page_calls:
+        assert call.args == ("mediaserver_browse_items",)
+        assert call.kwargs["sort_by"] == "name"
+        assert call.kwargs["year"] == 1999
+        assert call.kwargs["user_token"] == "legacy"
+        assert call.kwargs["remote_user_id"] == "remote"
+
+
+@pytest.mark.parametrize(("library_id", "failed_page"), [
+    ("unavailable", None),
+    ("stalled", MediaServerBrowsePage(has_more=True, next_start_index=0)),
+])
+def test_chain_browse_index_does_not_cache_failed_pagination(
+    browse_index_chain: MediaServerChain, library_id: str, failed_page: MediaServerBrowsePage | None,
+) -> None:
+    """
+    识别上游响应丢失或分页停滞，重试能重新生成索引。
+    """
+    chain = browse_index_chain
+    module = chain.run_module
+    module.side_effect = [None, failed_page, [[MediaServerBrowseName(0, "retry", "长安", "Movie")]]]
+    chain.media_server_repository.get_browse_initials.return_value = {}
+    query = MediaServerBrowseIndexQuery(server="Index test", library_id=library_id)
+    with pytest.raises(MediaServerBrowseIndexUnavailable):
+        chain.browse_index(query, account=320)
+    result = chain.browse_index(query, account=320)
+    assert result is not None
+    assert [row.item_id for row in result.entries] == ["retry"]
 
 
 @pytest.mark.parametrize("server_type,api_prefix", [("emby", "emby/"), ("jellyfin", ""), ("zspace", "emby/"), ("ugreen", "")])
@@ -145,6 +346,28 @@ def test_emby_browse_refresh_keeps_user_and_season_scopes() -> None:
     assert "/Users/viewer-2/Items" in http.get_res.call_args.args[0]
     http.get_res.return_value = _mock_response({}, status_code=403)
     assert emby_browse_items(cfg) is None
+
+
+def test_emby_seasons_fallback_title_when_name_empty() -> None:
+    """
+    季条目 Name 为空（如绿联）时按 IndexNumber 兜底生成标题，避免季列表被过滤为空。
+    """
+    http = Mock()
+    cfg = _emby_config(http)
+    http.get_res.return_value = _mock_response({
+        "Items": [
+            {"Id": "season-1", "Name": "", "Type": "Season", "IndexNumber": 1, "SeriesName": "九门"},
+            {"Id": "season-2", "Name": "第 2 季", "Type": "Season", "IndexNumber": 2},
+        ]
+    })
+
+    seasons = emby_seasons(cfg, "series-1")
+
+    assert seasons is not None
+    assert len(seasons) == 2
+    assert seasons[0].title == "第 1 季"
+    assert seasons[0].season_number == 1
+    assert seasons[1].title == "第 2 季"
 
 
 def test_emby_browse_filters_detail_seasons_episodes_and_subtitles() -> None:
@@ -334,8 +557,158 @@ def test_emby_browse_filters_detail_seasons_episodes_and_subtitles() -> None:
     assert http.delete_res.call_args.kwargs["params"]["PositionTicks"] == 2_400_000_000
 
 
+@pytest.mark.parametrize("server_type,api_prefix", [("emby", "emby/"), ("jellyfin", "")])
+@pytest.mark.parametrize("item_type", ["Movie", "Episode"])
+def test_emby_detail_expands_parts_without_mixing_media_versions(
+    server_type: str, api_prefix: str, item_type: str,
+) -> None:
+    """
+    分卷包含首段并遵循服务端顺序，后续 Video 条目不会混入多版本列表。
+
+    :param server_type: Emby 或 Jellyfin
+    :param api_prefix: 对应服务器的路由前缀
+    :param item_type: 主条目为电影或单集
+    """
+    http = Mock()
+    cfg = EmbyBrowseConfig(
+        host="http://media.test/", api_key="bound-token", user_id="viewer-1",
+        server_type=server_type, api_prefix=api_prefix, request_factory=lambda: http,
+        include_api_key_param=False,
+    )
+    http.get_res.side_effect = [
+        _mock_response({
+            "Id": "part-1", "Name": "第一段", "Type": item_type, "PartCount": 3,
+            "RunTimeTicks": 40_230_000, "Path": "/movies/cd1.mkv",
+            "MediaSources": [{"Id": "part-1"}, {"Id": "alternate-version"}],
+        }),
+        _mock_response({"Items": [
+            {"Id": "part-3", "Name": "服务端排序第一", "Type": "Video", "RunTimeTicks": 50_000_000,
+             "Path": "/movies/cd3.mkv", "MediaSources": [{"Id": "source-3"}]},
+            {"Id": "part-2", "Name": "服务端排序第二", "Type": "Video"},
+        ]}),
+    ]
+
+    detail = emby_item_detail(cfg, "part-1")
+
+    assert detail.part_count == 3
+    assert [part.model_dump() for part in detail.parts] == [
+        {"item_id": "part-1", "index": 1, "name": "第一段", "duration_ms": 4023,
+         "path": "/movies/cd1.mkv", "media_source_id": "part-1"},
+        {"item_id": "part-3", "index": 2, "name": "服务端排序第一", "duration_ms": 5000,
+         "path": "/movies/cd3.mkv", "media_source_id": "source-3"},
+        {"item_id": "part-2", "index": 3, "name": "服务端排序第二", "duration_ms": None,
+         "path": None, "media_source_id": None},
+    ]
+    assert [source.id for source in detail.media_sources] == ["part-1", "alternate-version"]
+    assert http.get_res.call_count == 2
+    assert http.get_res.call_args.args == (
+        f"http://media.test/{api_prefix}Videos/part-1/AdditionalParts", {"UserId": "viewer-1"},
+    )
+
+
+@pytest.mark.parametrize("part_count,expected", [(None, None), (1, 1), (0, None), (-1, None),
+                                                   (True, None), ("2", None), (2.5, None)])
+def test_emby_detail_only_fetches_parts_for_explicit_multipart_count(part_count: Any, expected: Any) -> None:
+    """
+    单文件、旧服务器及无效分卷数不增加远端查询，也不影响原有详情。
+
+    :param part_count: 上游报告的分卷数
+    :param expected: 归一后的分卷数
+    """
+    http = Mock()
+    http.get_res.return_value = _mock_response({
+        "Id": "movie", "Name": "电影", "Type": "Movie", "PartCount": part_count,
+    })
+
+    detail = emby_item_detail(_emby_config(http), "movie")
+
+    assert detail.title == "电影"
+    assert detail.part_count == expected
+    assert detail.parts == []
+    http.get_res.assert_called_once()
+
+
+@pytest.mark.parametrize("result", [
+    None, _mock_response({}, 404), _mock_response({}, 403), _mock_response({}, 500),
+    _mock_response({"Items": []}), _mock_response([]), _mock_response({"Items": {}}),
+    _mock_response({"Items": [None]}), _mock_response({"Items": [{"Name": "缺少标识"}]}),
+    _mock_response({"Items": [{"Id": "movie"}]}), RuntimeError("synthetic timeout"),
+])
+def test_emby_detail_keeps_primary_item_when_additional_parts_are_unavailable(result: Any) -> None:
+    """
+    分卷接口不可用或无法构造有效队列时保留主条目详情及多版本信息。
+
+    :param result: 分卷接口的失败或无效响应
+    """
+    http = Mock()
+    http.get_res.side_effect = [
+        _mock_response({"Id": "movie", "Name": "电影", "Type": "Movie", "PartCount": 2,
+                        "MediaSources": [{"Id": "movie"}]}),
+        result,
+    ]
+
+    detail = emby_item_detail(_emby_config(http), "movie")
+
+    assert detail.title == "电影"
+    assert detail.can_play is True
+    assert detail.part_count == 2
+    assert detail.parts == []
+    assert [source.id for source in detail.media_sources] == ["movie"]
+
+
+def test_emby_detail_uses_selected_version_item_for_its_own_parts() -> None:
+    """
+    用另一版本的媒体源标识重新查询详情时，首段和后续分卷均来自该版本。
+    """
+    http = Mock()
+    http.get_res.side_effect = [
+        _mock_response({"Id": "main", "Name": "默认版本", "Type": "Movie", "PartCount": 2,
+                        "MediaSources": [{"Id": "main"}, {"Id": "alternate"}]}),
+        _mock_response({"Items": [{"Id": "main-cd2", "Name": "默认版本第二段"}]}),
+        _mock_response({"Id": "alternate", "Name": "另一版本", "Type": "Movie", "PartCount": 2,
+                        "MediaSources": [{"Id": "alternate"}]}),
+        _mock_response({"Items": [{"Id": "alternate-cd2", "Name": "另一版本第二段"}]}),
+    ]
+    cfg = _emby_config(http)
+    main = emby_item_detail(cfg, "main")
+    selected = emby_item_detail(cfg, main.media_sources[1].id)
+
+    assert [part.item_id for part in main.parts] == ["main", "main-cd2"]
+    assert [part.item_id for part in selected.parts] == ["alternate", "alternate-cd2"]
+    assert http.get_res.call_args.args == (
+        "http://emby.test/emby/Videos/alternate/AdditionalParts", {"UserId": "user-1", "api_key": "test-key"},
+    )
+
+
+@pytest.mark.parametrize("path,expected", [
+    ("/movies/cd2.mkv", "/movies/cd2.mkv"),
+    ("https://cdn.test/cd2.mkv", "https://cdn.test/cd2.mkv"),
+    ("https://user:password@cdn.test/cd2.mkv", None),
+    ("https://cdn.test/cd2.mkv?api_key=test-key", None),
+    ("smb://user:password@media.test/cd2.mkv", None),
+])
+def test_emby_detail_parts_sanitize_remote_paths(path: str, expected: Any) -> None:
+    """
+    分卷保留可用路径，但不把媒体服务器密钥或远端账号密码返回客户端。
+
+    :param path: 分段条目报告的路径
+    :param expected: 允许返回客户端的路径
+    """
+    http = Mock()
+    http.get_res.side_effect = [
+        _mock_response({"Id": "movie", "Name": "电影", "Type": "Movie", "PartCount": 2}),
+        _mock_response({"Items": [{"Id": "cd2", "Path": path}]}),
+    ]
+
+    detail = emby_item_detail(_emby_config(http), "movie")
+
+    assert detail.parts[1].path == expected
+
+
 def test_plex_browse_detail_seasons_episodes_and_progress() -> None:
-    """验证 Plex 浏览、筛选、详情轨道解析、三层剧集、字幕流及进度回传。"""
+    """
+    验证 Plex 浏览、筛选、详情轨道解析、三层剧集、字幕流及进度回传。
+    """
     audio_stream = SimpleNamespace(streamType=2, index=1, codec="ac3", languageCode="eng", displayTitle="English 5.1", channels=6, default=True)
     ext_sub_stream = SimpleNamespace(streamType=3, id=901, index=2, codec="srt", languageCode="zho", displayTitle="中文", key="/library/streams/901")
     part = SimpleNamespace(id=55, container="mkv", size=123456, duration=3600000, streams=[audio_stream, ext_sub_stream])
@@ -399,6 +772,8 @@ def test_plex_browse_detail_seasons_episodes_and_progress() -> None:
     assert [(c.start_ms, c.title, c.image_url) for c in detail.chapters] == [(0, "片头", None), (60000, "正片", None)]
     movie.reload.assert_called_once_with(includeChapters=1)
     assert detail is not None
+    assert detail.part_count is None
+    assert detail.parts == []
     assert detail.tmdb_id == "603"
     assert detail.critic_rating == 83.0
     assert [(r.source, r.value, r.scale) for r in detail.ratings] == [
@@ -458,6 +833,11 @@ def test_mediaserver_browse_detail_and_server_subtitle_endpoints(monkeypatch: py
         title="第一集",
         resume_position_ms=30000,
         duration_ms=2400000,
+        part_count=2,
+        parts=[
+            {"item_id": "ep-1", "index": 1, "name": "第一段", "media_source_id": "src-1"},
+            {"item_id": "ep-1-cd2", "index": 2, "name": "第二段"},
+        ],
         media_sources=[
             MediaServerMediaSource(
                 id="src-1",
@@ -501,7 +881,14 @@ def test_mediaserver_browse_detail_and_server_subtitle_endpoints(monkeypatch: py
         assert browse["total_count"] == 1
         assert browse["items"][0]["unplayed_count"] == 8
         assert client.get("/api/v1/mediaserver/filters", params={"server": "Emby"}).json()["data"]["genres"] == ["科幻"]
-        assert client.get("/api/v1/mediaserver/detail", params={"server": "Emby", "itemid": "ep-1"}).json()["data"]["item_id"] == "ep-1"
+        detail_data = client.get(
+            "/api/v1/mediaserver/detail", params={"server": "Emby", "itemid": "ep-1"},
+        ).json()["data"]
+        assert detail_data["item_id"] == "ep-1"
+        assert detail_data["part_count"] == 2
+        assert [part["item_id"] for part in detail_data["parts"]] == ["ep-1", "ep-1-cd2"]
+        assert [part["index"] for part in detail_data["parts"]] == [1, 2]
+        assert [source["id"] for source in detail_data["media_sources"]] == ["src-1"]
         assert len(client.get("/api/v1/mediaserver/seasons", params={"server": "Emby", "itemid": "series-1"}).json()["data"]) == 1
         assert len(client.get("/api/v1/mediaserver/season-episodes", params={"server": "Emby", "itemid": "series-1", "season": 1}).json()["data"]) == 1
         assert client.post(
@@ -1192,3 +1579,39 @@ def test_plex_played_transport_failure_has_no_success_receipt(monkeypatch, raise
     http.get_res = Mock(side_effect=RuntimeError("synthetic failure")) if raises else Mock(return_value=None)
     monkeypatch.setattr(plexbrowse, "RequestUtils", Mock(return_value=http))
     assert plex_set_played("http://plex.test", "bound", "42", played=False) is False
+
+
+def test_chapters_keep_image_index_internal_only():
+    """
+    上游带章节图的章节保留图片索引，但索引不进入对外序列化结果。
+    """
+    from app.modules._base.embybrowse import _parse_chapters
+
+    chapters = _parse_chapters(
+        [
+            {"StartPositionTicks": 0, "Name": "片头", "ImageTag": "synthetic-tag"},
+            {"StartPositionTicks": 60_000_000, "Name": "正片"},
+        ],
+        duration_ms=3_600_000,
+    )
+
+    assert [chapter.image_index for chapter in chapters] == [0, None]
+    assert chapters[0].model_dump() == {"start_ms": 0, "title": "片头", "image_url": None}
+
+
+def test_chapter_image_url_requires_host_and_item(monkeypatch):
+    """
+    章节缩略图地址按条目与索引拼装，缺少配置或标识时返回 None。
+    """
+    from app.modules._base.embybrowse import EmbyBrowseConfig, emby_chapter_image_url
+
+    def cfg(host: str, api_key: str = "k") -> EmbyBrowseConfig:
+        return EmbyBrowseConfig(host=host, api_key=api_key, user_id="synthetic-user", server_type="emby")
+
+    assert emby_chapter_image_url(cfg(""), "42", 1) is None
+    assert emby_chapter_image_url(cfg("http://emby.test/"), "", 1) is None
+    url = emby_chapter_image_url(cfg("http://emby.test/"), "42", 1)
+    assert url is not None
+    assert "/Items/42/Images/Chapter/1" in url
+    assert "maxWidth=320" in url
+    assert "api_key=k" in url

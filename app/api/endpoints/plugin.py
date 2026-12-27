@@ -26,6 +26,7 @@ from app.api.context import (
 from app.api.dependencies.auth import (
     get_current_active_superuser,
     get_current_active_superuser_async,
+    require_agent_access,
 )
 from app.api.dependencies.plugin import get_plugin_config_command
 from app.api.endpoints.pluginfolder import router as plugin_folders_router
@@ -655,7 +656,9 @@ def plugin_sidebar_nav(
     "/agent_pets", summary="获取插件 Agent 助手形象", response_model=List[_SchemaPluginAgentPet]
 )
 def plugin_agent_pets(
-    _: _SchemaTokenPayload = Depends(verify_token), page: CompatiblePageParam = None, count: CompatibleCountParam = None
+    current_user: ApiPrincipal = Depends(require_agent_access),
+    page: CompatiblePageParam = None,
+    count: CompatibleCountParam = None,
 ) -> Any:
     """
     聚合已启用 Vue 插件声明的 Agent 助手形象（get_agent_pets），供前端助手入口选择与挂载。
@@ -1063,7 +1066,7 @@ def uninstall_plugin(plugin_id: str, _: ApiPrincipal = Depends(get_current_activ
     """
     plugin_manager = get_plugin_manager()
     try:
-        with plugin_manager.mutation(f"卸载插件 {plugin_id}"):
+        with plugin_manager.mutation(f"卸载插件 {plugin_id}", plugin_id):
             virtual_instance = plugin_manager.get_plugin_instance(plugin_id)
             source_instances = plugin_manager.get_plugin_source_instances(plugin_id)
             if not virtual_instance and source_instances:

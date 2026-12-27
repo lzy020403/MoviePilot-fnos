@@ -39,6 +39,8 @@ class SiteSchema(Enum):
     NexusProject = "NexusProject"
     # 星空的 FireFly 定制页面。
     StarSpace = "StarSpace"
+    # 戏台之上的 Bearer Token API。
+    StageAbove = "StageAbove"
     # 采用 NexusRabbit JSON 接口的站点。
     NexusRabbit = "NexusRabbit"
     # 憨憨的 NexusPHP 定制页面。
@@ -77,6 +79,8 @@ class SiteSchema(Enum):
     Piggo = "Piggo"
     # FluxTorrent 兼容层站点。
     FluxTorrent = "FluxTorrent"
+    # 基于 XBTIT 框架的站点。
+    Xbtit = "Xbtit"
 
 
 class SiteParserBase(metaclass=ABCMeta):

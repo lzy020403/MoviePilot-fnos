@@ -2,6 +2,7 @@
 验证手动整理的历史摘要、重做确认和失效任务恢复。
 """
 
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -15,14 +16,17 @@ from app.api.endpoints.transfer import (
     query_manual_transfer_history,
 )
 from app.application.history import (
+    TransferHistoryLookupService,
     TransferHistoryWrite,
 )
+from app.application.history.contracts import TransferHistorySnapshot
 from app.application.history.retry import (
     clear_transfer_failures,
     failed_retry_count,
     max_failed_retries,
     record_transfer_failure,
 )
+from app.application.storage import StorageSnapshot
 from app.application.transfer.workflow import TransferPlanningInput
 from app.chain.transfer.facade import TransferChain
 from app.db.adapters.history.transfer import TransactionalTransferHistoryRepository
@@ -30,6 +34,7 @@ from app.db.adapters.transfer.admission import TransactionalTransferAdmissionRep
 from app.db.models.transferpending import TransferPending
 from app.db.session import SessionFactory, async_session_scope
 from app.runtime.config import settings
+from app.schemas.system import StorageConf
 from app.schemas.transfer import ManualTransferItem, TransferInfo
 from app.schemas.types import MediaSource, MediaType
 from tests.support.transfer.files import (
@@ -330,6 +335,8 @@ def test_manual_history_auto_preserves_legacy_retry_and_success_force(monkeypatc
     chain = make_transfer_chain()
     fileitem = make_fileitem("/downloads/Test.Show.S01E01.mkv")
     history = SimpleNamespace(
+        errmsg=None,
+        failure_stage=None,
         id=15,
         status=status,
         mode="copy",
@@ -462,6 +469,8 @@ def test_manual_transfer_removes_failed_history_before_retry(monkeypatch):
     fileitem = make_fileitem("/downloads/Test.Show.S01E01.mkv")
     old_dest = make_fileitem("/library/Test Show/Test.Show.S01E01.mkv")
     history = SimpleNamespace(
+        errmsg=None,
+        failure_stage=None,
         id=7,
         status=False,
         mode="copy",
@@ -660,6 +669,8 @@ def test_manual_transfer_bypasses_retry_budget_when_exhausted(monkeypatch):
     fileitem = make_fileitem("/downloads/Test.Show.S01E01.mkv")
     old_dest = make_fileitem("/library/Test Show/Test.Show.S01E01.mkv")
     history = SimpleNamespace(
+        errmsg=None,
+        failure_stage=None,
         id=14,
         status=False,
         mode="copy",
@@ -891,6 +902,92 @@ def test_manual_skip_success_matches_storage_and_move_destination() -> None:
             repository.delete(history.id)
 
 
+def test_instance_history_compatibility_reads_old_type_only_for_first_account(monkeypatch):
+    """
+    源和移动目标的旧类型历史只属于首实例，失败新记录不能遮蔽旧成功历史。
+    """
+    repository = _history_repository()
+    source = make_fileitem("/storage-instance-history/source.mkv").model_copy(update={"storage": "nas-home"})
+    target = source.model_copy(update={"path": "/storage-instance-history/library/target.mkv"})
+    storages = [StorageConf(id="nas-home", type="smb"), StorageConf(id="nas-backup", type="smb")]
+    snapshot = StorageSnapshot(storages)
+    monkeypatch.setattr("app.application.storage.StorageHelper.get_storagies", lambda: list(storages))
+    histories = [repository.replace(TransferHistoryWrite(
+        src=source.path, src_storage="smb", dest=target.path, dest_storage="smb", mode="move", status=True,
+    )), repository.replace(TransferHistoryWrite(src=source.path, src_storage="nas-home", status=False))]
+    chain = make_transfer_chain()
+    chain.transfer_history_repository = repository
+    try:
+        for fileitem in (source, target):
+            assert [item.id for item in chain.get_manual_transfer_histories([fileitem])] == [histories[0].id]
+            assert chain.get_manual_transfer_histories([fileitem.model_copy(update={"storage": "nas-backup"})]) == []
+        found = chain._get_manual_transfer_history(source, repository, storage_aliases=snapshot.get_aliases(source.storage))
+        assert found.id == histories[0].id
+        assert found.src_storage == found.dest_storage == "smb"
+        found_dest = chain._get_manual_transfer_history(
+            target, repository, include_move_dest=True, storage_aliases=snapshot.get_aliases(target.storage),
+        )
+        assert found_dest.id == histories[0].id
+        assert found_dest.dest_storage == "smb"
+        second_target = target.model_copy(update={"storage": "nas-backup"})
+        assert chain._get_manual_transfer_history(
+            second_target, repository, include_move_dest=True, storage_aliases=snapshot.get_aliases(second_target.storage),
+        ) is None
+        empty_path_item = source.model_copy(update={"path": ""})
+        assert chain._get_manual_transfer_history(empty_path_item, repository, include_move_dest=True) is None
+        assert chain._get_successful_manual_transfer_histories(empty_path_item) == []
+        assert chain.get_manual_transfer_histories([empty_path_item]) == []
+        skipped = []
+        second = source.model_copy(update={"storage": "nas-backup"})
+        assert chain._filter_manual_transfer_history(
+            [(source, False), (second, False)], True, skipped.append, storage_snapshot=snapshot,
+        ) == [(second, False)]
+        assert skipped == [source]
+        storages.reverse()
+        assert chain.get_manual_transfer_histories([source]) == []
+        assert [item.id for item in chain.get_manual_transfer_histories([second])] == [histories[0].id]
+        assert repository.get(histories[0].id).src_storage == "smb"
+    finally:
+        for history in histories:
+            repository.delete(history.id)
+
+
+def test_reorganize_binds_old_target_to_entry_account_without_rewriting_history(monkeypatch):
+    """
+    查询历史后即使配置改序，清理也只操作请求入口账号且保留原历史 JSON。
+    """
+    chain = make_transfer_chain()
+    target = make_fileitem("/storage-instance-history/old-target.mkv").model_copy(update={"storage": "smb"})
+    history = SimpleNamespace(id=42, status=True, mode="copy", dest_fileitem=target.model_dump(),
+                              src="/source.mkv", src_storage="smb", transfer_task_id=None)
+    original = deepcopy(history.dest_fileitem)
+    snapshot = StorageSnapshot([StorageConf(id="nas-home", type="smb"), StorageConf(id="nas-backup", type="smb")])
+    lookups, deleted, histories = [], [], []
+
+    def query(*, storage, path):
+        """
+        记录严格目标查询所使用的固定身份。
+        """
+        lookups.append((storage, str(path)))
+        return target.model_copy(update={"storage": storage})
+
+    monkeypatch.setattr("app.chain.transfer.records.StorageChain", lambda: SimpleNamespace(
+        get_file_item_strict=query, delete_media_file=lambda item: deleted.append(item) or True,
+    ))
+    monkeypatch.setattr("app.application.storage.StorageHelper.get_storagies", lambda: [
+        StorageConf(id="nas-backup", type="smb"), StorageConf(id="nas-home", type="smb"),
+    ])
+    state, message = chain._delete_manual_transfer_history(
+        history, SimpleNamespace(delete=histories.append), storage_snapshot=snapshot,
+    )
+    assert state is True
+    assert message == ""
+    assert lookups == [("nas-home", target.path)]
+    assert [item.storage for item in deleted] == ["nas-home"]
+    assert histories == [history.id]
+    assert history.dest_fileitem == original
+
+
 def test_manual_reorganize_removes_success_history_and_old_target(monkeypatch):
     """
     用户确认重新整理后，应清理成功历史及非移动模式旧目标再执行。
@@ -998,7 +1095,7 @@ def test_explicit_durable_reorganize_discards_old_task_and_replans(monkeypatch):
     monkeypatch.setattr(
         chain,
         "_delete_manual_transfer_history",
-        lambda history, transfer_history_oper: deleted.append(
+        lambda history, transfer_history_oper, *, storage_snapshot=None: deleted.append(
             ("history", history.id)
         ) or (True, ""),
     )
@@ -1024,6 +1121,8 @@ def test_manual_explicit_identity_replans_failed_durable_history(monkeypatch):
     chain = make_transfer_chain()
     fileitem = make_fileitem("/downloads/Test.Show.S01E01.mkv")
     history = SimpleNamespace(
+        errmsg=None,
+        failure_stage=None,
         id=13,
         transfer_task_id="transfer-task-13",
         transfer_settlement_revision=2,
@@ -1055,7 +1154,7 @@ def test_manual_explicit_identity_replans_failed_durable_history(monkeypatch):
     monkeypatch.setattr(
         chain,
         "_delete_manual_transfer_history",
-        lambda history, transfer_history_oper: deleted.append(
+        lambda history, transfer_history_oper, *, storage_snapshot=None: deleted.append(
             ("history", history.id)
         ) or (True, ""),
     )
@@ -1192,3 +1291,77 @@ def test_manual_transfer_music_release_preferences_reject_invalid_codes(field, v
     """
     with pytest.raises(ValueError):
         ManualTransferItem(**{field: value})
+
+
+@pytest.mark.parametrize("failure_stage,errmsg,created_target", [
+    ("overwrite", "媒体库存在同名文件，当前覆盖模式为不覆盖", False),
+    (None, "媒体库存在同名文件，当前覆盖模式为不覆盖", False),
+    (None, "媒体库存在同名文件，且质量更好", False),
+    (None, "媒体库存在同名音乐文件，且目标音质更好", False),
+    ("transfer", "写入中断", True),
+])
+@pytest.mark.parametrize("reorganize", [False, True])
+def test_replanning_refused_transfer_keeps_existing_library_file(
+    monkeypatch, failure_stage, errmsg, created_target, reorganize,
+):
+    """
+    因目标已有文件而拒绝覆盖时，历史中的目标属于其他来源，重新规划不得删除；确认重新整理时仍按原约定清理。
+    """
+    chain = make_transfer_chain()
+    fileitem = make_fileitem("/downloads/Test.Show.S01E02.mkv")
+    existing = make_fileitem("/library/Test Show/Season 1/Test Show - S01E01.mkv")
+    history = TransferHistorySnapshot(
+        id=13, status=False, mode="copy", errmsg=errmsg, failure_stage=failure_stage,
+        dest_fileitem=existing.model_dump(), dest_storage="local", dest=existing.path,
+        src=fileitem.path, src_storage=fileitem.storage,
+    )
+    planned: list[str] = []
+    deleted: list[Any] = []
+    _patch_transfer_planning(monkeypatch, chain, fileitem, history, planned, deleted)
+
+    state, message = chain.do_transfer(
+        fileitem=fileitem, mediainfo=FakeMedia(286322), mtype=MediaType.TV, media_source=MediaSource.TMDB,
+        media_id="286322", background=False, manual=True, reorganize=reorganize,
+    )
+
+    assert (state, message) == (True, "")
+    assert planned == [fileitem.path]
+    assert (("target", existing.path) in deleted) is (created_target or reorganize)
+    assert ("history", 13) in deleted
+
+
+@pytest.mark.parametrize("status,failure_stage,cleans", [
+    (False, "overwrite", False), (False, "transfer", True), (True, None, True),
+])
+def test_history_retry_cleans_only_targets_written_by_task(monkeypatch, status, failure_stage, cleans):
+    """
+    从整理记录重试时清理该任务写入的旧目标，成功记录保持原有清理；拒绝覆盖指向的已有媒体文件不登记为待清理项。
+    """
+    source = make_fileitem("/downloads/Test.Show.S01E02.mkv")
+    existing = make_fileitem("/library/Test Show/Season 1/Test Show - S01E01.mkv")
+    record = TransferHistorySnapshot(
+        id=7, status=status, mode="copy", src_fileitem=source.model_dump(), dest_fileitem=existing.model_dump(),
+        failure_stage=failure_stage, errmsg="", src=source.path, src_storage="local",
+    )
+    captured = {}
+
+    class _FakeTransferChain:
+        """
+        在整理 API 与链调用边界记录待清理目标。
+        """
+
+        def manual_transfer(self, **kwargs):
+            """
+            保存整理参数并返回成功。
+            """
+            captured.update(kwargs)
+            return True, ""
+
+    monkeypatch.setattr("app.api.endpoints.transfer.TransferChain", _FakeTransferChain)
+    manual_transfer_endpoint(
+        transer_item=ManualTransferItem(logid=7), background=False,
+        history_query=TransferHistoryLookupService(SimpleNamespace(get=lambda _id: record)), _="token",
+    )
+
+    cleanup = captured["cleanup_dest_fileitem"]
+    assert (cleanup.path if cleanup else None) == (existing.path if cleans else None)

@@ -13,6 +13,14 @@ self.post_message(title="字幕附件", text="请下载查看", file_path=subtit
 `channel`、`userid`、`source`、`mtype` 等既有路由参数继续适用。省略渠道时沿用用户的通知配置，
 不会因为带附件而绕过通知权限或把私聊转为群发。
 
+结构化富文本使用 `rich_content` 传入 `app.sdk.notification` 中的数据类型，宿主按渠道能力排版。
+结构化内容带 `image` 时，Telegram 服务器按原地址拉取封面，宿主不代为下载上传。封面地址不可访问时，
+Telegram 会拒绝整条富文本消息：单条富文本且纯文本投影不超过 4096 字时，主程序自动降级为纯文本重发，
+表格等富文本样式会丢失；超出分段或长度上限时整条发送失败，不会降级重发。附带封面的长通知应确保封面可由
+Telegram 服务器访问，内网或本地图片需要原图展示时应改用 `native_image=True`。
+指定 `notice_type` 后，用户可以用插件通知模板调整样式。写法和示例见官方插件仓的
+[插件富文本通知](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/docs/faq/23-rich-notification.md)。
+
 | 参数 | 统一含义 |
 | --- | --- |
 | `image` | 默认是原有通知封面；使用 `native_image=True` 时表示独立原图 |
@@ -20,6 +28,7 @@ self.post_message(title="字幕附件", text="请下载查看", file_path=subtit
 | `file_path` | 本地附件路径，发送后保留源文件 |
 | `file_name` | 可选的接收端展示名称，默认使用源文件名 |
 | `title` / `text` | 图片或附件的说明，不因发送附件而忽略 |
+| `icon` | 可选的通知来源图标引用：HTTP(S) 地址、`site:<站点ID>` 或 `plugin:<图标文件名>`；缺省使用插件自身图标，仅由支持来源图标的渠道（当前为 AppPush）交给客户端解析，不替代 `image` |
 
 原图输入须大于 5 字节且不超过 10 MiB，不裁切或改写源图片字节。接收端仍可能生成自己的预览图。
 只接受路径上传的客户端使用运行时临时目录内的短期副本，上传结束即清理；不会删除调用方文件或写入图片缓存。
@@ -48,3 +57,7 @@ self.post_message(title="字幕附件", text="请下载查看", file_path=subtit
 文件不支持时通知中显示“附件未发送”及展示名称，不发送原始本地路径，不伪造附件下载链接。
 原图不支持上传时使用现有行内图片或图片链接；Base64 和本地路径不会作为文字发送给接收者。
 下载、上传或发送失败保留错误信息，接口入队不代表远端已经收到。离线测试与 CI 不能替代真实账号验收。
+
+## 渠道平台扩展边界
+
+公共用例、授权、受众、发送时间与 Outbox 保持由宿主执行；平台身份、地址协议、凭据、诊断与特殊分段由所属模块实现。注册方式、兼容和完整调用链见[平台边界](channel-refactor/platform-boundaries.md)。

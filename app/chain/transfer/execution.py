@@ -31,6 +31,7 @@ from app.application.transfer.workflow import (
     TransferAdmissionConflictError,
     TransferLeaseLostError,
     TransferTask,
+    bind_transfer_storage_identity,
 )
 from app.chain.media import MediaChain
 from app.chain.tmdb import TmdbChain
@@ -40,6 +41,7 @@ from app.chain.transfer.records import apply_download_history_classification
 from app.domain.context import MediaInfo, MusicInfo
 from app.domain.media import is_music_media_source
 from app.domain.meta.metamusic import MetaMusic
+from app.runtime.features import media_enabled
 from app.runtime.log import logger
 from app.schemas.exception import StorageOperationUncertainError
 from app.schemas.transfer import TransferInfo
@@ -59,6 +61,21 @@ class _TransferManualReviewRequired(RuntimeError):
     """
     表示外部结果无法严格判定，任务已隔离等待人工复核。
     """
+
+
+def _restore_download_username(task: TransferTask) -> Any:
+    """
+    在识别前优先从下载历史补齐发起下载的用户名，并返回下载历史对象。
+
+    用户归属独立于识别路径：下载器轮询可能已预载媒体信息，入库通知仍需回到发起下载的用户。
+
+    :param task: 待执行的整理任务
+    :return: 任务携带的下载历史；未携带时返回 None
+    """
+    download_history = task.download_history
+    if download_history and not task.username:
+        task.username = download_history.username
+    return download_history
 
 
 class _TransferRetryExhausted(RuntimeError):
@@ -453,6 +470,8 @@ class TransferExecutionOwner(_TransferOwnerBase):
         """
         持久化源文件并在内存入队前取得执行租约。
         """
+        if task:
+            bind_transfer_storage_identity(task)
         fileitem = task.fileitem if task else None
         if not fileitem or not fileitem.storage or not fileitem.path:
             raise ValueError("整理任务缺少源文件身份")
@@ -465,6 +484,7 @@ class TransferExecutionOwner(_TransferOwnerBase):
                 src_path=fileitem.path,
                 planning_input=planning_input,
                 replace_inactive=bool(task.manual),
+                **({"legacy_storages": task.storage_aliases[1:]} if len(task.storage_aliases) > 1 else {}),
             ),
         )
         task.bind_admission_task_id(admission.task_id)
@@ -494,6 +514,8 @@ class TransferExecutionOwner(_TransferOwnerBase):
         """
         恢复准入时的 CUE 策略并执行，统一记录 checkpoint 前的失败或异常。
         """
+        if not media_enabled(getattr(task.mediainfo, "type", None)) or not media_enabled(task.mtype):
+            return False, "音乐功能已关闭"
         try:
             cue_enabled = cast(Optional[bool], task.planning_input.options.get("music_cue_enable")) if task.planning_input else None
             with use_music_cue(cue_enabled):
@@ -536,6 +558,7 @@ class TransferExecutionOwner(_TransferOwnerBase):
         未规划任务缺少文件名元数据时走可结算的规划拒绝，不猜测季集或执行文件操作。
         """
         try:
+            download_history = _restore_download_username(task)
             if task.plan_checkpoint is not None:
                 return cast(
                     Optional[Tuple[bool, str]],
@@ -557,9 +580,7 @@ class TransferExecutionOwner(_TransferOwnerBase):
             mediainfo_changed = False
             need_obtain_images = False
             if not mediainfo:
-                download_history = task.download_history
                 if download_history:
-                    task.username = download_history.username
                     history_year_conflict = self._is_movie_year_conflict(
                         task.meta, download_history
                     )
@@ -669,16 +690,18 @@ class TransferExecutionOwner(_TransferOwnerBase):
                 )
 
             if not task.target_directory:
+                directory_helper = (DirectoryHelper(storage_snapshot=task.storage_snapshot)
+                                    if task.storage_snapshot is not None else DirectoryHelper())
                 if task.target_path:
                     # 指定目标路径，`手动整理`场景下使用，忽略源目录匹配，使用指定目录匹配
-                    task.target_directory = DirectoryHelper().get_dir(
+                    task.target_directory = directory_helper.get_dir(
                         media=task.mediainfo,
                         dest_path=task.target_path,
                         target_storage=task.target_storage,
                     )
                 else:
                     # 启用源目录匹配时，根据源目录匹配下载目录，否则按源目录同盘优先原则，如无源目录，则根据媒体信息获取目标目录
-                    task.target_directory = DirectoryHelper().get_dir(
+                    task.target_directory = directory_helper.get_dir(
                         media=task.mediainfo,
                         storage=task.fileitem.storage,
                         src_path=Path(cast(str, task.fileitem.path)),
@@ -702,8 +725,9 @@ class TransferExecutionOwner(_TransferOwnerBase):
             self.jobview.running_task(task)
 
             # 广播事件，请示额外的源、目标存储支持。
-            source_oper = self._TransferChain__select_storage_oper(task.fileitem.storage)
-            target_oper = self._TransferChain__select_storage_oper(task.target_storage)
+            storage_options = {"snapshot": task.storage_snapshot} if task.storage_snapshot is not None else {}
+            source_oper = self._TransferChain__select_storage_oper(task.fileitem.storage, **storage_options)
+            target_oper = self._TransferChain__select_storage_oper(task.target_storage, **storage_options)
 
             # 纯规划先提交 持久执行检查点，任何文件副作用只能发生在提交之后。
             transferinfo = self._plan_checkpoint_and_execute(

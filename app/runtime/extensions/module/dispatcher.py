@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol, cast
 
+from app.domain.site import is_music_only_site
 from app.foundation.reflection import ObjectUtils
 from app.runtime.execution import run_in_threadpool_to_completion
 from app.runtime.extensions.module.contracts import (
@@ -20,7 +21,10 @@ from app.runtime.extensions.module.contracts import (
     get_module_method_contract,
     is_explicit_module_method,
 )
+from app.runtime.features import media_enabled, music_enabled
+from app.runtime.invocation import prepare_module_provider_call
 from app.runtime.log import logger
+from app.runtime.network import site_request_allowed
 from app.runtime.observability import observe_duration, record_metric
 from app.schemas.exception import RateLimitExceededException
 
@@ -56,6 +60,45 @@ class PluginModuleCatalog(Protocol):
 
 ModuleErrorHandler = Callable[..., None]
 AsyncFunctionRunner = Callable[..., Any]
+
+
+def _music_site_resource_request(method: str, site: object) -> bool:
+    """
+    识别纯音乐站点的资源请求，避免未指定媒体类型的搜索绕过业务关闭策略。
+
+    :param method: 模块方法名称
+    :param site: 调用方提供的站点索引配置
+    :return: 是否为纯音乐站点的搜索或种子刷新请求
+    """
+    return (
+        method in {"search_torrents", "async_search_torrents", "refresh_torrents", "async_refresh_torrents"}
+        and isinstance(site, Mapping) and is_music_only_site(site)
+    )
+
+
+def _request_disabled(method: str, args: tuple[Any, ...], kwargs: Mapping[str, Any]) -> bool:
+    """
+    在插件与宿主提供方执行前检查即时音乐门禁、站点策略及资源边界。
+
+    保留站点维护访问只允许签到和账号状态等维护请求，不会放行纯音乐资源抓取。
+
+    :param method: 模块方法名称
+    :param args: 模块调用的位置参数
+    :param kwargs: 模块调用的命名参数
+    :return: 请求包含已关闭的音乐能力或被禁止站点时返回 True
+    """
+    site = kwargs.get("site")
+    if isinstance(site, Mapping) and not site_request_allowed(str(site.get("url") or site.get("domain") or "")):
+        return True
+    if music_enabled():
+        return False
+    if _music_site_resource_request(method, site) or get_module_method_contract(method).family == "music":
+        return True
+    for value in (*args, *kwargs.values()):
+        if not media_enabled(value) or not media_enabled(getattr(value, "type", None)):
+            return True
+    source = kwargs.get("media_source")
+    return getattr(source, "value", source) in ("musicbrainz", "theaudiodb", "doubanmusic")
 
 
 class FrozenModuleProviderMissingError(LookupError):
@@ -203,17 +246,18 @@ class ModuleInvocationDispatcher:
         **kwargs: Any,
     ) -> Any:
         """
-        解析全部冻结引用后运行前置钩子，并严格执行原顺序 provider。
+        解析全部冻结引用，仅在首个可调用提供方执行前运行一次前置钩子。
         """
+        if _request_disabled(method, args, kwargs):
+            return initial_result
         resolved = self._resolve_frozen_plugin_providers(method, providers)
-        if resolved and before_invoke is not None:
-            before_invoke()
         return self._execute_plugin_provider_sequence(
             method,
             initial_result,
             resolved,
             *args,
             strict_errors=True,
+            before_invoke=before_invoke,
             **kwargs,
         )
 
@@ -239,9 +283,15 @@ class ModuleInvocationDispatcher:
         """
         按统一聚合规则调度，并由调用方选择是否隔离 provider 异常。
         """
+        if _request_disabled(method, args, kwargs):
+            return None
         contract = get_module_method_contract(method)
         logger.debug("模块方法契约：%s -> %s", method, contract.family)
         result = None
+        host_module = kwargs.pop("_host_module", None)
+        if host_module is not None:
+            # 已认证 SDK 解析只交给清单指定的宿主 owner，不能先由插件或其他平台接管。
+            return self.execute_system_modules(method, result, *args, strict_errors=strict_errors, _host_module=host_module, **kwargs)
         if contract.public_to_plugins:
             with observe_duration(
                 "module.provider.duration", method=method, provider_type="plugin"
@@ -274,6 +324,8 @@ class ModuleInvocationDispatcher:
         """
         以与同步路径相同的聚合规则执行同步或异步模块方法。
         """
+        if _request_disabled(method, args, kwargs):
+            return None
         contract = get_module_method_contract(method)
         logger.debug("异步模块方法契约：%s -> %s", method, contract.family)
         result = None
@@ -314,6 +366,8 @@ class ModuleInvocationDispatcher:
         """
         同步执行插件方法，保留插件顺序、短路和列表合并语义。
         """
+        if _request_disabled(method, args, kwargs):
+            return result
         providers = self._collect_plugin_providers(
             method,
             error_kwargs=kwargs,
@@ -412,14 +466,19 @@ class ModuleInvocationDispatcher:
         providers: tuple[_PluginProvider, ...],
         *args: Any,
         strict_errors: bool = False,
+        before_invoke: Callable[[], None] | None = None,
         **kwargs: Any,
     ) -> Any:
         """
         按统一契约执行已解析插件序列，并按调用模式处理 provider 故障。
         """
         aggregation = get_module_method_contract(method).aggregation
+        running_before_invoke = False
         for provider in providers:
             try:
+                invocation = prepare_module_provider_call(method, provider.func, args, kwargs)
+                if invocation is None:
+                    continue
                 self._record_legacy_hit(
                     method,
                     caller_type="plugin",
@@ -439,7 +498,14 @@ class ModuleInvocationDispatcher:
                 )
                 if call_mode is _ProviderCallMode.STOP:
                     break
-                provider_result = provider.func(*args, **compatible_module_kwargs(method, provider.func, kwargs))
+                if before_invoke is not None:
+                    running_before_invoke = True
+                    before_invoke()
+                    running_before_invoke = False
+                    before_invoke = None
+                provider_result = invocation.map_result(provider.func(
+                    *invocation.args, **compatible_module_kwargs(method, provider.func, dict(invocation.kwargs)),
+                ))
                 self._diagnose_result(method, provider_result, "plugin")
                 result = self._aggregate_provider_result(
                     result,
@@ -448,6 +514,8 @@ class ModuleInvocationDispatcher:
                     aggregation,
                 )
             except RateLimitExceededException as err:
+                if running_before_invoke:
+                    raise
                 self._rate_limit_handler(
                     err,
                     "插件",
@@ -458,6 +526,8 @@ class ModuleInvocationDispatcher:
                 if strict_errors:
                     raise
             except Exception as err:
+                if running_before_invoke:
+                    raise
                 self._record_timeout(method, "plugin", err)
                 self._plugin_error_handler(
                     err,
@@ -480,6 +550,8 @@ class ModuleInvocationDispatcher:
         """
         异步执行插件方法，并把同步函数移入线程池。
         """
+        if _request_disabled(method, args, kwargs):
+            return result
         aggregation = get_module_method_contract(method).aggregation
         for plugin, module_dict in self._plugin_catalog.get_plugin_modules().items():
             plugin_id, plugin_name = plugin
@@ -491,6 +563,9 @@ class ModuleInvocationDispatcher:
                     )
                 func = module_dict.get(method)
                 if not func:
+                    continue
+                invocation = prepare_module_provider_call(method, func, args, kwargs)
+                if invocation is None:
                     continue
                 self._record_legacy_hit(
                     method,
@@ -507,7 +582,9 @@ class ModuleInvocationDispatcher:
                 )
                 if call_mode is _ProviderCallMode.STOP:
                     break
-                provider_result = await self._async_call(func, *args, **compatible_module_kwargs(method, func, kwargs))
+                provider_result = invocation.map_result(await self._async_call(
+                    func, *invocation.args, **compatible_module_kwargs(method, func, dict(invocation.kwargs)),
+                ))
                 self._diagnose_result(method, provider_result, "plugin")
                 result = self._aggregate_provider_result(
                     result,
@@ -540,11 +617,14 @@ class ModuleInvocationDispatcher:
         result: Any,
         *args: Any,
         strict_errors: bool = False,
+        _host_module: str | None = None,
         **kwargs: Any,
     ) -> Any:
         """
         同步执行按优先级排序的宿主模块，并支持签名接力。
         """
+        if _request_disabled(method, args, kwargs):
+            return result
         logger.debug("请求系统模块执行：%s ...", method)
         aggregation = get_module_method_contract(method).aggregation
         modules = sorted(
@@ -553,6 +633,8 @@ class ModuleInvocationDispatcher:
         )
         for module in modules:
             module_id = module.__class__.__name__
+            if _host_module is not None and module_id != _host_module:
+                continue
             module_name = self._module_name(module, module_id)
             try:
                 func = getattr(module, method)
@@ -614,6 +696,8 @@ class ModuleInvocationDispatcher:
         """
         异步执行宿主模块，并保持同步路径的签名接力与聚合顺序。
         """
+        if _request_disabled(method, args, kwargs):
+            return result
         logger.debug("请求系统模块执行：%s ...", method)
         aggregation = get_module_method_contract(method).aggregation
         modules = sorted(

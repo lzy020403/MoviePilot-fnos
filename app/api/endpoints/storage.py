@@ -14,9 +14,9 @@ from starlette.background import BackgroundTask
 from starlette.responses import FileResponse, Response
 
 from app.api.dependencies.auth import (
-    get_current_active_manage_user,
     get_current_active_superuser,
     get_current_active_user,
+    require_web_operation,
 )
 from app.api.principal import ApiPrincipal
 from app.api.response import (
@@ -25,7 +25,7 @@ from app.api.response import (
     CompatiblePageParam,
     ResponseAPIRouter,
 )
-from app.application.configuration import get_api_runtime_config_snapshot
+from app.application.configuration import get_api_runtime_config_snapshot, get_configured_system_config
 from app.application.directory import DirectoryHelper
 from app.application.storage import StorageHelper
 from app.chain.media import MediaChain
@@ -36,11 +36,13 @@ from app.runtime.localization import LocaleHelper
 from app.runtime.progress import ProgressHelper
 from app.schemas.common import ManageRequest as _SchemaManageRequest
 from app.schemas.file import FileItem as _SchemaFileItem
+from app.schemas.file import FileURI as _SchemaFileURI
 from app.schemas.response import Response as _SchemaResponse
 from app.schemas.storage import StorageCatalogOption as _SchemaStorageCatalogOption
+from app.schemas.storage import StorageInstanceSettings as _SchemaStorageInstanceSettings
 from app.schemas.storage import StorageOption as _SchemaStorageOption
 from app.schemas.system import TransferDirectoryConf as _SchemaTransferDirectoryConf
-from app.schemas.types import ProgressKey, StorageSchema
+from app.schemas.types import ProgressKey, StorageSchema, SystemConfigKey
 
 router = ResponseAPIRouter()
 
@@ -64,7 +66,7 @@ def directory_settings(
     directory_type: str = "all",
     storage_type: str = "all",
     name: Optional[str] = None,
-    _: ApiPrincipal = Depends(get_current_active_manage_user),
+    _: ApiPrincipal = Depends(require_web_operation("storage.settings")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> _SchemaResponse[Any]:
@@ -132,13 +134,37 @@ def storage_options(
     count: CompatibleCountParam = None,
 ) -> List[_SchemaStorageOption]:
     """
-    返回不包含连接配置和凭据的存储名称与类型。
+    返回不包含连接配置和凭据的实例身份、名称与类型。
     """
     return [
-        _SchemaStorageOption(name=storage.name or storage.type or "", type=storage.type or "")
+        _SchemaStorageOption(id=storage.id, name=storage.name or storage.type or "", type=storage.type or "")
         for storage in StorageHelper.get_storagies()
         if storage.type
     ]
+
+
+@router.post(
+    "/instances",
+    summary="保存存储实例名称与顺序",
+    response_model=_SchemaResponse[List[_SchemaStorageOption]],
+)
+async def save_storage_instances(
+    instances: List[_SchemaStorageInstanceSettings],
+    _: ApiPrincipal = Depends(get_current_active_superuser),
+) -> _SchemaResponse[Any]:
+    """
+    原子保存实例元数据，连接配置取自事务内最新记录，避免覆盖并发授权刷新结果。
+    """
+    try:
+        saved = await get_configured_system_config().async_set(
+            SystemConfigKey.Storages,
+            [item.model_dump() for item in instances],
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    if saved is False:
+        return _SchemaResponse(success=False, message="存储配置保存失败")
+    return _SchemaResponse(success=True, data=storage_options(_=_))
 
 
 @router.get(
@@ -154,6 +180,10 @@ def storage_catalog(
     """
     返回所有可新增存储类型及其展示元数据，不包含连接配置和凭据。
     """
+    catalog = dict(_STORAGE_CATALOG_META)
+    for storage in StorageHelper.get_storagies():
+        if storage.type and storage.type not in catalog:
+            catalog[storage.type] = (storage.type, "mdi-cloud-outline", True)
     return [
         _SchemaStorageCatalogOption(
             type=storage_type,
@@ -165,7 +195,7 @@ def storage_catalog(
             icon=icon,
             remote=remote,
         )
-        for storage_type, (default_name, icon, remote) in _STORAGE_CATALOG_META.items()
+        for storage_type, (default_name, icon, remote) in catalog.items()
     ]
 
 
@@ -199,21 +229,25 @@ def list_files(
     fileitem: _SchemaFileItem,
     sort: Optional[str] = "updated_at",
     keyword: Optional[str] = None,
-    _: ApiPrincipal = Depends(get_current_active_manage_user),
+    _: ApiPrincipal = Depends(require_web_operation("storage.list")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
+    case_sensitive: bool = False,
 ) -> Any:
     """
-    查询当前目录下所有目录和文件
+    在完整的当前目录中按名称匹配，再排序并按需分页。
 
     :param fileitem: 文件项
     :param sort: 排序方式，name:按名称排序，time:按修改时间排序
     :param keyword: 通配符过滤，支持 * 和 ?，如 *.mkv、movie?.*
     :param _: 依赖注入的已登录管理身份，仅用于权限校验
-    :return: 所有目录和文件
+    :param page: 从 1 开始的结果页码，和 count 同时省略时返回全部匹配项
+    :param count: 每页匹配条数
+    :param case_sensitive: 名称匹配是否区分大小写，默认忽略大小写
+    :return: 当前目录中匹配的文件和目录
     """
     fileitem = _ensure_manage_storage_item(fileitem, _)
-    return _list_files(fileitem=fileitem, sort=sort, keyword=keyword)
+    return _list_files(fileitem=fileitem, sort=sort, keyword=keyword, case_sensitive=case_sensitive)
 
 
 def _list_files(
@@ -221,14 +255,21 @@ def _list_files(
     fileitem: _SchemaFileItem,
     sort: Optional[str],
     keyword: Optional[str],
+    case_sensitive: bool = False,
 ) -> List[_SchemaFileItem]:
     """
     执行目录查询、通配符过滤和稳定排序，供管理端与 Agent 安全入口复用。
+
+    :param fileitem: 已完成权限校验的目录项
+    :param sort: 名称或修改时间排序
+    :param keyword: 完整文件名的通配符模式
+    :param case_sensitive: 是否区分大小写，Agent 入口沿用默认行为
+    :return: 分页前的全部匹配项
     """
     file_list = StorageChain().list_files(fileitem)
     if file_list:
         if keyword:
-            _pat = re.compile(fnmatch.translate(keyword), re.IGNORECASE)
+            _pat = re.compile(fnmatch.translate(keyword), 0 if case_sensitive else re.IGNORECASE)
             file_list = [f for f in file_list if _pat.match(f.name or "")]
         if sort == "name":
             file_list.sort(key=lambda x: text_tools.natural_sort_key(x.name or ""))
@@ -244,15 +285,25 @@ def _split_agent_storage_path(value: Optional[str], default_storage: str) -> tup
     Agent 端点不应把用户提交的路径直接交给存储提供方；这里先统一
     ``storage:/path`` 与 ``/path`` 两种表示，后续只和已配置目录根比较。
     """
-    raw = str(value or "/").strip() or "/"
-    storage = default_storage or StorageSchema.Local.value
-    for storage_schema in StorageSchema:
-        prefix = f"{storage_schema.value}:"
-        if raw.startswith(prefix):
-            storage = storage_schema.value
-            raw = raw[len(prefix):] or "/"
-            break
-    return storage, raw
+    raw = str(value or "/")
+    if not raw.strip():
+        raw = "/"
+    storage, path = _SchemaFileURI.split_uri(raw, default_storage or StorageSchema.Local.value)
+    return storage, path or "/"
+
+
+def _canonical_storage_item(fileitem: _SchemaFileItem) -> _SchemaFileItem:
+    """
+    在权限检查和提供方查询前统一 URI 表示，并冻结类型别名当前指向的账号。
+
+    :param fileitem: 客户端输入；不原地改写输入或其子条目
+    :return: 路径和存储身份一致的文件项，之后配置改序不会改变本次访问账号
+    """
+    storage, path = _split_agent_storage_path(fileitem.path, fileitem.storage or "local")
+    storage = StorageHelper().get_storage_id(storage)
+    if storage == fileitem.storage and path == fileitem.path:
+        return fileitem
+    return fileitem.model_copy(update={"storage": storage, "path": path})
 
 
 def _is_path_below(root: Path, target: Path) -> bool:
@@ -274,10 +325,12 @@ def _is_agent_storage_path_allowed(fileitem: _SchemaFileItem) -> bool:
     路径都按真实路径比较，以阻止通过符号链接逃逸本地配置根目录。
     """
     try:
+        references = StorageHelper.get_storage_references()
         requested_storage, requested_raw_path = _split_agent_storage_path(
             fileitem.path,
             fileitem.storage or StorageSchema.Local.value,
         )
+        requested_storage = references.get(requested_storage, requested_storage)
         configured_roots: list[tuple[str, str]] = []
         for directory in DirectoryHelper.get_dirs():
             for path_value, storage_value in (
@@ -290,7 +343,7 @@ def _is_agent_storage_path_allowed(fileitem: _SchemaFileItem) -> bool:
                     path_value,
                     storage_value or StorageSchema.Local.value,
                 )
-                configured_roots.append((root_storage, root_raw_path))
+                configured_roots.append((references.get(root_storage, root_storage), root_raw_path))
 
         if requested_storage == StorageSchema.Local.value:
             requested_path = Path(requested_raw_path).expanduser()
@@ -336,7 +389,7 @@ def _is_safe_storage_child_name(name: Optional[str]) -> bool:
 
 def _storage_child_item(fileitem: _SchemaFileItem, name: str) -> _SchemaFileItem:
     """
-    按存储类型构造一个待校验的子路径文件项。
+    保留存储实例身份，按本地或远端路径语义构造待校验的子项。
     """
     if (fileitem.storage or StorageSchema.Local.value) == StorageSchema.Local.value:
         child_path = (Path(fileitem.path or "/") / name).as_posix()
@@ -350,7 +403,7 @@ def _storage_child_item(fileitem: _SchemaFileItem, name: str) -> _SchemaFileItem
 
 def _storage_sibling_item(fileitem: _SchemaFileItem, name: str) -> _SchemaFileItem:
     """
-    按存储类型构造一个待校验的同级目标路径。
+    保留存储实例身份，按本地或远端路径语义构造同级目标路径。
 
     重命名接口实际把目标放在源对象的父目录中，不能复用创建子目录
     使用的 ``当前路径/名称`` 计算方式。
@@ -381,9 +434,7 @@ def _storage_identity_matches(
     ``drive_id``，所以凡是客户端提交了这些标识，都必须与服务端回执
     完全一致；缺少服务端回执时拒绝继续操作。
     """
-    if (requested.storage or StorageSchema.Local.value) != (
-        actual.storage or StorageSchema.Local.value
-    ):
+    if not StorageHelper().is_same_storage(requested.storage or "local", actual.storage or "local"):
         return False
     for field in ("fileid", "drive_id"):
         requested_value = getattr(requested, field, None)
@@ -402,6 +453,7 @@ def _resolve_verified_storage_item(
     候选对象，底层实际操作必须使用同一个已核验的 ``FileItem``，避免
     合法路径搭配另一组远端文件 ID 或云盘空间标识。
     """
+    fileitem = _canonical_storage_item(fileitem)
     if not _is_agent_storage_path_allowed(fileitem):
         return None
     try:
@@ -441,6 +493,7 @@ def _ensure_manage_storage_item(
     超级管理员沿用原有完整文件管理能力；其他管理用户必须使用按路径
     查询并完成身份绑定的对象，失败时拒绝访问。
     """
+    fileitem = _canonical_storage_item(fileitem)
     if not hasattr(current_user, "is_superuser") or current_user.is_superuser:
         return fileitem
     actual = _resolve_verified_storage_item(fileitem)
@@ -459,7 +512,7 @@ def list_agent_files(
     fileitem: _SchemaFileItem,
     sort: Optional[str] = "updated_at",
     keyword: Optional[str] = None,
-    _: Any = Depends(get_current_active_user),
+    _: Any = Depends(require_web_operation("storage.list")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> List[_SchemaFileItem]:
@@ -476,7 +529,7 @@ def list_agent_files(
 def mkdir(
     fileitem: _SchemaFileItem,
     name: str,
-    _: ApiPrincipal = Depends(get_current_active_manage_user),
+    _: ApiPrincipal = Depends(require_web_operation("storage.mkdir")),
 ) -> Any:
     """
     创建目录
@@ -500,7 +553,7 @@ def mkdir(
 @router.post("/delete", summary="删除文件或目录", response_model=_SchemaResponse[None])
 def delete(
     fileitem: _SchemaFileItem,
-    _: ApiPrincipal = Depends(get_current_active_manage_user),
+    _: ApiPrincipal = Depends(require_web_operation("storage.delete")),
 ) -> Any:
     """
     删除文件或目录
@@ -545,7 +598,7 @@ def _cleanup_remote_temp_file(fileitem: _SchemaFileItem, tmp_file: Path) -> None
 )
 def download(
     fileitem: _SchemaFileItem,
-    _: ApiPrincipal = Depends(get_current_active_manage_user),
+    _: ApiPrincipal = Depends(require_web_operation("storage.list")),
 ) -> Any:
     """
     下载文件或目录
@@ -580,7 +633,7 @@ def download(
 )
 def image(
     fileitem: _SchemaFileItem,
-    _: ApiPrincipal = Depends(get_current_active_manage_user),
+    _: ApiPrincipal = Depends(require_web_operation("storage.list")),
 ) -> Any:
     """
     读取存储中的图片并作为 JPEG 响应返回。
@@ -605,7 +658,7 @@ def rename(
     fileitem: _SchemaFileItem,
     new_name: str,
     recursive: Optional[bool] = False,
-    _: ApiPrincipal = Depends(get_current_active_manage_user),
+    _: ApiPrincipal = Depends(require_web_operation("storage.rename")),
 ) -> Any:
     """
     重命名文件或目录
