@@ -81,31 +81,51 @@ mkdir -p "${WORK_HOME}" "${CONFIG_DIR}" "${CLOAK_DIR}" \
   "${PROJECT_PREPACK}" "${PROJECT_TOOLS}" \
   "${PACK_ROOT}/app/prepack-cache"
 
-# Download url list into dest (first success wins). Prefer aria2 multi-conn when present.
+# LAN GitHub accelerator. Prefer user-specified 6780, then the currently open 7890.
+detect_github_proxy() {
+  if [ -n "${GITHUB_DOWNLOAD_PROXY:-}" ]; then
+    echo "${GITHUB_DOWNLOAD_PROXY}"
+    return 0
+  fi
+  local host port
+  for hostport in "192.168.2.2:6780" "192.168.2.2:7890"; do
+    host="${hostport%:*}"
+    port="${hostport#*:}"
+    if timeout 1 bash -c "echo >/dev/tcp/${host}/${port}" 2>/dev/null; then
+      echo "http://${hostport}"
+      return 0
+    fi
+  done
+  echo ""
+}
+
+GITHUB_DOWNLOAD_PROXY="$(detect_github_proxy)"
+if [ -n "${GITHUB_DOWNLOAD_PROXY}" ]; then
+  echo "==> GitHub download proxy: ${GITHUB_DOWNLOAD_PROXY}"
+  export GITHUB_DOWNLOAD_PROXY
+else
+  echo "==> GitHub download proxy: none"
+fi
+
+# Download url list into dest (first success wins). Prefer curl via LAN proxy.
 download_cached() {
   local dest="$1"
   shift
   local tmp="${dest}.partial"
   local url
+  local curl_proxy=()
   if [ -f "${dest}" ] && [ "$(stat -c%s "${dest}" 2>/dev/null || echo 0)" -gt 1024 ]; then
     echo "  reuse $(basename "${dest}") ($(du -h "${dest}" | awk '{print $1}'))"
     return 0
   fi
   rm -f "${tmp}"
+  if [ -n "${GITHUB_DOWNLOAD_PROXY}" ]; then
+    curl_proxy=(-x "${GITHUB_DOWNLOAD_PROXY}")
+  fi
   for url in "$@"; do
     echo "  try ${url}"
-    if command -v aria2c >/dev/null 2>&1; then
-      if aria2c -x 8 -s 8 -k 1M --connect-timeout=20 --timeout=60 --max-tries=2 \
-          --allow-overwrite=true --auto-file-renaming=false \
-          -d "$(dirname "${tmp}")" -o "$(basename "${tmp}")" "${url}"; then
-        if [ -f "${tmp}" ] && [ "$(stat -c%s "${tmp}")" -gt 1024 ]; then
-          mv -f "${tmp}" "${dest}"
-          echo "  saved $(basename "${dest}") ($(du -h "${dest}" | awk '{print $1}'))"
-          return 0
-        fi
-      fi
-    elif curl -fL --connect-timeout 20 --retry 2 --retry-delay 2 --max-time 900 \
-        -o "${tmp}" "${url}"; then
+    if curl -fL --connect-timeout 20 --retry 2 --retry-delay 2 --max-time 900 \
+        "${curl_proxy[@]}" -o "${tmp}" "${url}"; then
       if [ -f "${tmp}" ] && [ "$(stat -c%s "${tmp}")" -gt 1024 ]; then
         mv -f "${tmp}" "${dest}"
         echo "  saved $(basename "${dest}") ($(du -h "${dest}" | awk '{print $1}'))"
@@ -113,6 +133,23 @@ download_cached() {
       fi
     fi
     rm -f "${tmp}" || true
+    if command -v aria2c >/dev/null 2>&1; then
+      local aria_proxy=()
+      if [ -n "${GITHUB_DOWNLOAD_PROXY}" ]; then
+        aria_proxy=(--all-proxy="${GITHUB_DOWNLOAD_PROXY}")
+      fi
+      if aria2c -x 8 -s 8 -k 1M --connect-timeout=20 --timeout=60 --max-tries=2 \
+          --allow-overwrite=true --auto-file-renaming=false \
+          "${aria_proxy[@]}" \
+          -d "$(dirname "${tmp}")" -o "$(basename "${tmp}")" "${url}"; then
+        if [ -f "${tmp}" ] && [ "$(stat -c%s "${tmp}")" -gt 1024 ]; then
+          mv -f "${tmp}" "${dest}"
+          echo "  saved $(basename "${dest}") ($(du -h "${dest}" | awk '{print $1}'))"
+          return 0
+        fi
+      fi
+      rm -f "${tmp}" || true
+    fi
   done
   echo "  download failed for $(basename "${dest}")" >&2
   return 1
@@ -120,11 +157,12 @@ download_cached() {
 
 github_urls() {
   local url="$1"
+  # Direct GitHub first when LAN proxy is available; mirrors often stall.
+  echo "${url}"
   echo "https://gh-proxy.com/${url}"
   echo "https://ghproxy.net/${url}"
   echo "https://gh.llkk.cc/${url}"
   echo "https://ghfast.top/${url}"
-  echo "${url}"
 }
 
 export HOME="${WORK_HOME}"
@@ -407,7 +445,7 @@ fi
 RES_REV_FILE="${CACHE_DIR}/resources-rev.txt"
 RES_URL="https://github.com/jxxghp/MoviePilot-Resources/archive/refs/heads/main.zip"
 RES_HEAD_SHA="$(
-  GITHUB_TOKEN="${GITHUB_TOKEN:-}" "${LOCAL_PYBIN}" - <<'PY' 2>/dev/null || true
+  GITHUB_TOKEN="${GITHUB_TOKEN:-}" GITHUB_DOWNLOAD_PROXY="${GITHUB_DOWNLOAD_PROXY:-}" "${LOCAL_PYBIN}" - <<'PY' 2>/dev/null || true
 import json, os, urllib.request
 url = "https://api.github.com/repos/jxxghp/MoviePilot-Resources/git/refs/heads/main"
 req = urllib.request.Request(
@@ -420,8 +458,14 @@ req = urllib.request.Request(
 token = os.environ.get("GITHUB_TOKEN", "").strip()
 if token:
     req.add_header("Authorization", f"Bearer {token}")
+proxy = os.environ.get("GITHUB_DOWNLOAD_PROXY", "").strip()
+opener = urllib.request.build_opener()
+if proxy:
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+    )
 try:
-    with urllib.request.urlopen(req, timeout=45) as resp:
+    with opener.open(req, timeout=45) as resp:
         print(json.load(resp)["object"]["sha"])
 except Exception:
     print("")
@@ -532,6 +576,15 @@ if [ -n "${WORK}" ]; then
   if [ -f "${LOCAL_SERVER}/app/modules/filemanager/storages/local.py" ]; then
     cp -a "${LOCAL_SERVER}/app/modules/filemanager/storages/local.py" \
       "${SERVER}/app/modules/filemanager/storages/local.py"
+  fi
+  if [ -f "${LOCAL_SERVER}/app/api/endpoints/media.py" ]; then
+    cp -a "${LOCAL_SERVER}/app/api/endpoints/media.py" \
+      "${SERVER}/app/api/endpoints/media.py"
+  fi
+  if [ -f "${LOCAL_SERVER}/app/modules/thetvdb/__init__.py" ]; then
+    mkdir -p "${SERVER}/app/modules/thetvdb"
+    cp -a "${LOCAL_SERVER}/app/modules/thetvdb/__init__.py" \
+      "${SERVER}/app/modules/thetvdb/__init__.py"
   fi
   if [ -f "${LOCAL_SERVER}/watch-restart.sh" ]; then
     cp -a "${LOCAL_SERVER}/watch-restart.sh" "${SERVER}/watch-restart.sh"

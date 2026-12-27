@@ -39,8 +39,12 @@ fnos/app/server/*
 !fnos/app/server/.gitkeep
 fnos/app/runtime/
 .runtime-cache/
+# Persistent prepack caches on NAS/build host (cloakbrowser Chromium, uv wheels)
+.cache/
 moviepilot.fpk
 *.fpk
+releases/*
+!releases/.gitkeep
 
 
 # Pylint 检查报告与缓存
